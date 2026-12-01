@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@clerk/clerk-react";
 import { useNavigate } from "react-router-dom";
+import { ElevnAdSlot } from "../components/ElevnAdSlot";
+import { GO_API_BASE } from "../services/apiBase";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8080";
+const API_URL = GO_API_BASE;
 
 export default function ElevenFeed() {
   const { getToken } = useAuth();
@@ -14,18 +16,20 @@ export default function ElevenFeed() {
   const [composerOpen, setComposerOpen] = useState(false);
   const [toast, setToast] = useState("");
   const sentinel = useRef(null);
+  const loadingRequest = useRef(false);
 
-  const headers = async (json = false) => {
+  const headers = useCallback(async (json = false) => {
     const token = await getToken();
     const value = token ? { Authorization: "Bearer " + token } : {};
     return json ? { ...value, "Content-Type": "application/json" } : value;
-  };
+  }, [getToken]);
 
-  const load = async (nextCursor = "") => {
-    if (loading) return;
-    setLoading(true);
+  const load = useCallback(async (nextCursor = "") => {
+    if (loadingRequest.current) return;
+    loadingRequest.current = true;
     try {
       const auth = await headers();
+      setLoading(true);
       const query = nextCursor ? `?cursor=${encodeURIComponent(nextCursor)}` : "";
       const response = await fetch(`${API_URL}/api/posts/feed${query}`, { headers: auth });
       if (!response.ok) throw new Error("Could not load the feed.");
@@ -35,11 +39,18 @@ export default function ElevenFeed() {
     } catch (error) {
       setToast(error.message);
     } finally {
+      loadingRequest.current = false;
       setLoading(false);
     }
-  };
+  }, [headers]);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) load();
+    });
+    return () => { active = false; };
+  }, [load]);
   useEffect(() => {
     if (!sentinel.current || !cursor) return;
     const observer = new IntersectionObserver((entries) => {
@@ -47,7 +58,7 @@ export default function ElevenFeed() {
     }, { rootMargin: "300px" });
     observer.observe(sentinel.current);
     return () => observer.disconnect();
-  }, [cursor]);
+  }, [cursor, load]);
 
   const follow = async (post) => {
     if (!post.authorUuid || post.authorUuid === "ELE") return;
@@ -92,6 +103,8 @@ export default function ElevenFeed() {
         </div>
         <button type="button" onClick={() => setComposerOpen(true)} aria-label="Create clip or post">＋</button>
       </header>
+
+      <ElevnAdSlot placement="PLAYER_BANNER" />
 
       <div className="eleven-feed-toggle" role="tablist" aria-label="Feed type">
         <button type="button" className={mode === "CLIP" ? "active" : ""} onClick={() => setMode("CLIP")}>Clips</button>

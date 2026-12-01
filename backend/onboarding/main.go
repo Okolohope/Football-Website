@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,10 +29,11 @@ import (
 )
 
 type server struct {
-	db       *pgxpool.Pool
-	jwks     *keyfunc.JWKS
-	frontend string
-	storage  *objectStorage
+	db             *pgxpool.Pool
+	jwks           *keyfunc.JWKS
+	frontend       string
+	clerkSecretKey string
+	storage        *objectStorage
 }
 
 type playerProfile struct {
@@ -47,6 +49,9 @@ type playerProfile struct {
 	City            string   `json:"city"`
 	Gender          string   `json:"gender"`
 	PrimaryPosition string   `json:"primaryPosition"`
+	PositionDetail  string   `json:"positionDetail"`
+	PlayerUUID      string   `json:"playerUuid,omitempty"`
+	ClaimCode       string   `json:"claimCode,omitempty"`
 	PreferredFoot   string   `json:"preferredFoot"`
 	PlayingLevel    string   `json:"playingLevel"`
 	YearsPlaying    string   `json:"yearsPlaying"`
@@ -58,24 +63,47 @@ type playerProfile struct {
 	AvatarKey       string   `json:"avatarKey"`
 }
 
+func loadDotEnv() error {
+	for _, path := range []string{"backend/onboarding/.env", "onboarding/.env", ".env"} {
+		_, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect environment file %s: %w", path, err)
+		}
+		if err := godotenv.Load(path); err != nil {
+			return fmt.Errorf("load environment file %s: %w", path, err)
+		}
+		return nil
+	}
+	return nil
+}
+
 var allowedValues = map[string]map[string]bool{
 	"ageGroup":        {"Under 15": true, "15-17": true, "18-21": true, "22+": true},
 	"gender":          {"Male": true, "Female": true, "Prefer not to say": true},
 	"primaryPosition": {"Forward": true, "Midfielder": true, "Defender": true, "Goalkeeper": true},
-	"preferredFoot":   {"Left": true, "Right": true, "Both": true},
-	"playingLevel":    {"Academy": true, "Amateur": true, "Semi-professional": true, "Professional": true},
-	"yearsPlaying":    {"1": true, "2": true, "3": true, "4+": true},
+	"positionDetail": {
+		"": true, "GK": true, "LB": true, "CB": true, "RB": true, "LWB": true, "RWB": true,
+		"CDM": true, "CM": true, "CAM": true, "LM": true, "RM": true, "LW": true,
+		"RW": true, "SS": true, "CF": true, "ST": true,
+	},
+	"preferredFoot": {"Left": true, "Right": true, "Both": true},
+	"playingLevel":  {"Academy": true, "Amateur": true, "Semi-professional": true, "Professional": true},
+	"yearsPlaying":  {"1": true, "2": true, "3": true, "4+": true},
 }
 
 func main() {
-	if err := godotenv.Load(".env"); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Fatalf("load .env: %v", err)
+	if err := loadDotEnv(); err != nil {
+		log.Fatal(err)
 	}
 	databaseURL := os.Getenv("DATABASE_URL")
 	issuer := strings.TrimRight(os.Getenv("CLERK_ISSUER_URL"), "/")
 	frontend := os.Getenv("FRONTEND_ORIGIN")
-	if databaseURL == "" || issuer == "" || frontend == "" {
-		log.Fatal("DATABASE_URL, CLERK_ISSUER_URL, and FRONTEND_ORIGIN are required")
+	clerkSecretKey := strings.TrimSpace(os.Getenv("CLERK_SECRET_KEY"))
+	if databaseURL == "" || issuer == "" || frontend == "" || clerkSecretKey == "" {
+		log.Fatal("DATABASE_URL, CLERK_ISSUER_URL, FRONTEND_ORIGIN, and CLERK_SECRET_KEY are required")
 	}
 	if _, err := url.ParseRequestURI(frontend); err != nil {
 		log.Fatalf("invalid FRONTEND_ORIGIN: %v", err)
@@ -104,9 +132,19 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{db: db, jwks: jwks, frontend: frontend, storage: storage}
+	s := &server{
+		db:             db,
+		jwks:           jwks,
+		frontend:       frontend,
+		clerkSecretKey: clerkSecretKey,
+		storage:        storage,
+	}
 	mux := http.NewServeMux()
+	mux.Handle("/api/auth/sync", s.withSecurity(s.requireAuth(http.HandlerFunc(s.syncAuthSession))))
+	mux.Handle("/api/auth/session-state", s.withSecurity(s.requireAuth(http.HandlerFunc(s.getAuthSessionState))))
 	mux.Handle("/api/player/profile", s.withSecurity(s.requireAuth(http.HandlerFunc(s.profile))))
+	mux.Handle("/api/player/pre-registration/", s.withSecurity(http.HandlerFunc(s.lookupPreRegisteredPlayer)))
+	mux.Handle("/api/player/roster-claims/lookup", s.withSecurity(s.requireAuth(http.HandlerFunc(s.lookupRosterClaim))))
 	mux.Handle("/api/player/avatar", s.withSecurity(s.requireAuth(http.HandlerFunc(s.uploadAvatar))))
 	mux.Handle("/api/posts/media", s.withSecurity(s.requireAuth(http.HandlerFunc(s.uploadPostMedia))))
 	mux.Handle("/api/posts/feed", s.withSecurity(s.requireAuth(http.HandlerFunc(s.postFeed))))
@@ -132,6 +170,9 @@ func main() {
 	mux.Handle("/api/coach/offers/", s.withSecurity(s.requireAuth(http.HandlerFunc(s.coachOfferDetail))))
 	mux.Handle("/api/messages", s.withSecurity(s.requireAuth(http.HandlerFunc(s.messages))))
 	mux.Handle("/api/messages/", s.withSecurity(s.requireAuth(http.HandlerFunc(s.messagesThread))))
+	RegisterPlayerExtensions(mux, s.db, func(h http.HandlerFunc) http.HandlerFunc {
+		return s.withSecurity(s.requireAuth(h)).ServeHTTP
+	})
 	mux.HandleFunc("/api/webhooks/clerk", s.clerkWebhook)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -147,13 +188,18 @@ func main() {
 
 func (s *server) withSecurity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" && r.Header.Get("Origin") != s.frontend {
+		origin := r.Header.Get("Origin")
+		if origin != "" && !frontendOriginAllowed(origin, s.frontend) {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
-		w.Header().Set("Access-Control-Allow-Origin", s.frontend)
+		allowOrigin := s.frontend
+		if origin != "" {
+			allowOrigin = origin
+		}
+		w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -164,6 +210,34 @@ func (s *server) withSecurity(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func frontendOriginAllowed(origin, configuredOrigin string) bool {
+	if origin == configuredOrigin {
+		return true
+	}
+
+	requestURL, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	configuredURL, err := url.Parse(configuredOrigin)
+	if err != nil {
+		return false
+	}
+	isLoopback := func(host string) bool {
+		return strings.EqualFold(host, "localhost") ||
+			strings.EqualFold(host, "127.0.0.1") ||
+			strings.EqualFold(host, "::1")
+	}
+
+	return requestURL.Scheme == configuredURL.Scheme &&
+		requestURL.Port() == configuredURL.Port() &&
+		requestURL.User == nil && configuredURL.User == nil &&
+		(requestURL.Path == "" || requestURL.Path == "/") &&
+		(configuredURL.Path == "" || configuredURL.Path == "/") &&
+		isLoopback(requestURL.Hostname()) &&
+		isLoopback(configuredURL.Hostname())
 }
 
 func (s *server) requireAuth(next http.Handler) http.Handler {
@@ -194,6 +268,512 @@ func (s *server) requireAuth(next http.Handler) http.Handler {
 
 type userIDKey struct{}
 
+type clerkEmailAddress struct {
+	ID           string `json:"id"`
+	EmailAddress string `json:"email_address"`
+}
+
+type clerkUser struct {
+	ID                    string              `json:"id"`
+	Username              string              `json:"username"`
+	FirstName             string              `json:"first_name"`
+	LastName              string              `json:"last_name"`
+	ImageURL              string              `json:"image_url"`
+	PrimaryEmailAddressID string              `json:"primary_email_address_id"`
+	EmailAddresses        []clerkEmailAddress `json:"email_addresses"`
+	UnsafeMetadata        map[string]any      `json:"unsafe_metadata"`
+	PublicMetadata        map[string]any      `json:"public_metadata"`
+}
+
+type authSessionState struct {
+	ClerkID    string `json:"clerk_id"`
+	Email      string `json:"email"`
+	Role       string `json:"role"`
+	Onboarded  bool   `json:"onboarded"`
+	RedirectTo string `json:"redirect_to"`
+}
+
+func normalizeAccountRole(value any) string {
+	role, ok := value.(string)
+	if !ok {
+		return ""
+	}
+	switch strings.ToUpper(strings.TrimSpace(role)) {
+	case "PLAYER":
+		return "PLAYER"
+	case "COACH":
+		return "COACH"
+	default:
+		return ""
+	}
+}
+
+func resolveNewAccountRole(user clerkUser, fallbackRole string) (string, error) {
+	requestedRole := normalizeAccountRole(user.UnsafeMetadata["requestedRole"])
+	if requestedRole == "" {
+		requestedRole = normalizeAccountRole(fallbackRole)
+	}
+	publicRole := normalizeAccountRole(user.PublicMetadata["role"])
+	if requestedRole != "" && publicRole != "" && requestedRole != publicRole {
+		return "", fmt.Errorf("Clerk role metadata conflicts")
+	}
+	if requestedRole == "" {
+		requestedRole = publicRole
+	}
+	if requestedRole == "" {
+		return "", fmt.Errorf("new Clerk account has no requested role")
+	}
+	return requestedRole, nil
+}
+
+func fallbackUsername(clerkID string, attempt int) string {
+	base := "elevn_" + strings.ToLower(strings.ReplaceAll(clerkID, "_", ""))
+	suffix := ""
+	if attempt > 0 {
+		suffix = fmt.Sprintf("_%d", attempt)
+	}
+	maxBaseLength := 80 - len(suffix)
+	if len(base) > maxBaseLength {
+		base = base[:maxBaseLength]
+	}
+	return base + suffix
+}
+
+func roleRedirect(role string, onboarded bool) string {
+	switch role {
+	case "PLAYER":
+		if onboarded {
+			return "/feed"
+		}
+		return "/player"
+	case "COACH":
+		if onboarded {
+			return "/coach/squad"
+		}
+		return "/coach/onboarding"
+	default:
+		return "/account"
+	}
+}
+
+func (s *server) clerkUserByID(ctx context.Context, clerkID string) (clerkUser, error) {
+	var user clerkUser
+	endpoint := "https://api.clerk.com/v1/users/" + url.PathEscape(clerkID)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return user, err
+	}
+	request.Header.Set("Authorization", "Bearer "+s.clerkSecretKey)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return user, fmt.Errorf("request Clerk user: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return user, fmt.Errorf("Clerk user lookup returned HTTP %d", response.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&user); err != nil {
+		return user, fmt.Errorf("decode Clerk user: %w", err)
+	}
+	if user.ID != clerkID {
+		return user, fmt.Errorf("Clerk returned a different user")
+	}
+	return user, nil
+}
+
+func (s *server) setClerkPublicMetadata(
+	ctx context.Context,
+	clerkID string,
+	role string,
+	onboarded bool,
+) error {
+	payload, err := json.Marshal(map[string]any{
+		"public_metadata": map[string]any{
+			"role":      role,
+			"onboarded": onboarded,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	endpoint := "https://api.clerk.com/v1/users/" + url.PathEscape(clerkID) + "/metadata"
+	request, err := http.NewRequestWithContext(
+		ctx, http.MethodPatch, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+s.clerkSecretKey)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return fmt.Errorf("update Clerk public metadata: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("Clerk metadata update returned HTTP %d", response.StatusCode)
+	}
+	return nil
+}
+
+func normalizePreRegisteredPlayerUUID(value string) (string, error) {
+	value = strings.ToUpper(strings.TrimSpace(value))
+	if len(value) != 35 || !strings.HasPrefix(value, "ELE") {
+		return "", fmt.Errorf("invalid pre-registered player ELE UUID")
+	}
+	for _, character := range value[3:] {
+		if (character < '0' || character > '9') && (character < 'A' || character > 'F') {
+			return "", fmt.Errorf("invalid pre-registered player ELE UUID")
+		}
+	}
+	return value, nil
+}
+
+func (s *server) claimPreRegisteredPlayer(
+	ctx context.Context,
+	user clerkUser,
+	playerUUID string,
+) (string, bool, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("begin player identity claim: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	email := ""
+	for _, address := range user.EmailAddresses {
+		if address.ID == user.PrimaryEmailAddressID {
+			email = strings.TrimSpace(address.EmailAddress)
+			break
+		}
+	}
+	if email == "" && len(user.EmailAddresses) > 0 {
+		email = strings.TrimSpace(user.EmailAddresses[0].EmailAddress)
+	}
+
+	var role string
+	var onboarded bool
+	err = tx.QueryRow(ctx, `
+		UPDATE users
+		SET clerk_id = $1,
+			email = CASE
+				WHEN NULLIF($2, '') IS NULL OR EXISTS (
+					SELECT 1 FROM users other
+					WHERE other.email = $2 AND other.clerk_id <> $1
+				) THEN email
+				ELSE $2
+			END,
+			avatar_url = CASE WHEN $3 <> '' THEN $3 ELSE avatar_url END,
+			is_roster_placeholder = FALSE,
+			updated_at = NOW()
+		WHERE player_uuid = $4
+		  AND role = 'PLAYER'
+		  AND is_roster_placeholder = TRUE
+		RETURNING role, onboarded
+	`, user.ID, email, user.ImageURL, playerUUID).Scan(&role, &onboarded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var existingUUID string
+		err = tx.QueryRow(ctx, `
+			SELECT player_uuid, role, onboarded
+			FROM users
+			WHERE clerk_id = $1
+		`, user.ID).Scan(&existingUUID, &role, &onboarded)
+		if err == nil && strings.EqualFold(existingUUID, playerUUID) && role == "PLAYER" {
+			return role, onboarded, nil
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", false, fmt.Errorf("check existing player identity claim: %w", err)
+		}
+		return "", false, fmt.Errorf("ELE UUID is invalid or has already been claimed")
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("bind Clerk account to pre-registered player: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", false, fmt.Errorf("commit player identity claim: %w", err)
+	}
+	return role, onboarded, nil
+}
+
+func (s *server) syncClerkIdentity(ctx context.Context, user clerkUser) (authSessionState, error) {
+	return s.syncClerkIdentityWithFallback(ctx, user, "", "")
+}
+
+func (s *server) syncClerkIdentityWithFallback(
+	ctx context.Context,
+	user clerkUser,
+	fallbackRole string,
+	fallbackPlayerUUID string,
+) (authSessionState, error) {
+	var state authSessionState
+	if user.ID == "" {
+		return state, fmt.Errorf("Clerk user ID is missing")
+	}
+
+	email := ""
+	for _, address := range user.EmailAddresses {
+		if address.ID == user.PrimaryEmailAddressID {
+			email = strings.TrimSpace(address.EmailAddress)
+			break
+		}
+	}
+	if email == "" && len(user.EmailAddresses) > 0 {
+		email = strings.TrimSpace(user.EmailAddresses[0].EmailAddress)
+	}
+	if email == "" {
+		return state, fmt.Errorf("Clerk user has no email address")
+	}
+
+	var role string
+	var onboarded bool
+	err := s.db.QueryRow(ctx, `
+		SELECT role, onboarded
+		FROM users
+		WHERE clerk_id = $1
+	`, user.ID).Scan(&role, &onboarded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		role, err = resolveNewAccountRole(user, fallbackRole)
+		if err != nil {
+			return state, err
+		}
+
+		preRegisteredUUID, _ := user.UnsafeMetadata["playerUuid"].(string)
+		if strings.TrimSpace(preRegisteredUUID) == "" {
+			preRegisteredUUID = fallbackPlayerUUID
+		}
+		if strings.TrimSpace(preRegisteredUUID) != "" {
+			if role != "PLAYER" {
+				return state, fmt.Errorf("only player accounts can claim a pre-registered player identity")
+			}
+			preRegisteredUUID, err = normalizePreRegisteredPlayerUUID(preRegisteredUUID)
+			if err != nil {
+				return state, err
+			}
+			role, onboarded, err = s.claimPreRegisteredPlayer(ctx, user, preRegisteredUUID)
+			if err != nil {
+				return state, err
+			}
+		} else {
+			username := strings.TrimSpace(user.Username)
+			if username == "" {
+				username = fallbackUsername(user.ID, 0)
+			} else if len(username) > 80 {
+				username = username[:80]
+			}
+			insertEmail := email
+			displayName := strings.TrimSpace(strings.Join([]string{user.FirstName, user.LastName}, " "))
+			if displayName == "" {
+				displayName = strings.Split(email, "@")[0]
+			}
+			created := false
+			lastConflict := "player UUID"
+			for attempt := 0; attempt < 12; attempt++ {
+				var playerUUID any
+				if role == "PLAYER" {
+					var numberBytes [8]byte
+					if _, err := rand.Read(numberBytes[:]); err != nil {
+						return state, fmt.Errorf("generate player UUID: %w", err)
+					}
+					playerUUID = fmt.Sprintf("ELE%d", 30000+int(binary.LittleEndian.Uint64(numberBytes[:])%70000))
+				}
+				_, err = s.db.Exec(ctx, `
+				INSERT INTO users (
+					clerk_id, email, role, onboarded, player_uuid, username,
+					display_name, avatar_url
+				)
+				VALUES ($1, NULLIF($2, ''), $3, FALSE, $4, $5, $6, NULLIF($7, ''))
+				ON CONFLICT DO NOTHING
+			`, user.ID, insertEmail, role, playerUUID, username, displayName, user.ImageURL)
+				if err != nil {
+					return state, fmt.Errorf("create Neon user: %w", err)
+				}
+				err = s.db.QueryRow(ctx, `
+				SELECT role, onboarded
+				FROM users
+				WHERE clerk_id = $1
+			`, user.ID).Scan(&role, &onboarded)
+				if err == nil {
+					created = true
+					break
+				}
+				if !errors.Is(err, pgx.ErrNoRows) {
+					return state, fmt.Errorf("load created Neon role: %w", err)
+				}
+
+				var conflict bool
+				if insertEmail != "" {
+					err = s.db.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM users
+						WHERE email = $1 AND clerk_id <> $2
+					)
+				`, insertEmail, user.ID).Scan(&conflict)
+					if err != nil {
+						return state, fmt.Errorf("check Neon email uniqueness: %w", err)
+					}
+					if conflict {
+						insertEmail = ""
+						lastConflict = "email"
+						log.Printf("sync Clerk account: email already belongs to another Neon account; storing no email")
+						continue
+					}
+				}
+
+				err = s.db.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM users
+					WHERE username = $1 AND clerk_id <> $2
+				)
+			`, username, user.ID).Scan(&conflict)
+				if err != nil {
+					return state, fmt.Errorf("check Neon username uniqueness: %w", err)
+				}
+				if conflict {
+					username = fallbackUsername(user.ID, attempt+1)
+					lastConflict = "username"
+					continue
+				}
+			}
+			if !created {
+				return state, fmt.Errorf(
+					"could not create a unique Neon user record after retries (last conflict: %s)",
+					lastConflict,
+				)
+			}
+		}
+	} else if err == nil {
+		// Do not let mutable Clerk usernames or emails block sign-in when they
+		// collide with legacy Neon records; account identity is the Clerk ID.
+		_, err = s.db.Exec(ctx, `
+			UPDATE users
+			SET display_name = CASE
+					WHEN NOT onboarded AND NOT pre_registered_name AND $2 <> '' THEN $2
+					ELSE display_name
+				END,
+				avatar_url = CASE WHEN $3 <> '' THEN $3 ELSE avatar_url END,
+				updated_at = NOW()
+			WHERE clerk_id = $1
+		`, user.ID,
+			strings.TrimSpace(strings.Join([]string{user.FirstName, user.LastName}, " ")),
+			user.ImageURL)
+	}
+	if err != nil {
+		return state, fmt.Errorf("load synchronized Neon role: %w", err)
+	}
+	if role != "PLAYER" && role != "COACH" {
+		return state, fmt.Errorf("Neon account role is invalid")
+	}
+	publicOnboarded, hasPublicOnboarded := user.PublicMetadata["onboarded"].(bool)
+	if normalizeAccountRole(user.PublicMetadata["role"]) != role ||
+		!hasPublicOnboarded || publicOnboarded != onboarded {
+		if err := s.setClerkPublicMetadata(ctx, user.ID, role, onboarded); err != nil {
+			return state, err
+		}
+	}
+	state = authSessionState{
+		ClerkID:    user.ID,
+		Email:      email,
+		Role:       role,
+		Onboarded:  onboarded,
+		RedirectTo: roleRedirect(role, onboarded),
+	}
+	return state, nil
+}
+
+func (s *server) syncAuthSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var input struct {
+		RequestedRole string `json:"requestedRole"`
+		PlayerUUID    string `json:"playerUuid"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil && err != io.EOF {
+		http.Error(w, "invalid account sync request", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		http.Error(w, "account sync request must contain one JSON object", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(input.RequestedRole) != "" &&
+		normalizeAccountRole(input.RequestedRole) == "" {
+		http.Error(w, "invalid requested account role", http.StatusBadRequest)
+		return
+	}
+	playerUUID := ""
+	if strings.TrimSpace(input.PlayerUUID) != "" {
+		var err error
+		playerUUID, err = normalizePreRegisteredPlayerUUID(input.PlayerUUID)
+		if err != nil {
+			http.Error(w, "invalid pre-registered player ELE UUID", http.StatusBadRequest)
+			return
+		}
+	}
+	clerkID := r.Context().Value(userIDKey{}).(string)
+	user, err := s.clerkUserByID(r.Context(), clerkID)
+	if err != nil {
+		log.Printf("load Clerk user for auth sync: %v", err)
+		http.Error(w, "Account setup could not be synchronized. Please try again.", http.StatusBadGateway)
+		return
+	}
+	state, err := s.syncClerkIdentityWithFallback(
+		r.Context(),
+		user,
+		input.RequestedRole,
+		playerUUID,
+	)
+	if err != nil {
+		log.Printf("sync Clerk account: %v", err)
+		http.Error(w, "Account setup could not be synchronized. Please try again.", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *server) getAuthSessionState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	clerkID := r.Context().Value(userIDKey{}).(string)
+	if _, err := s.db.Exec(r.Context(), `
+		UPDATE users AS u
+		SET onboarded = TRUE, updated_at = NOW()
+		WHERE u.clerk_id = $1
+		  AND u.role = 'PLAYER'
+		  AND u.onboarded = FALSE
+		  AND EXISTS (
+			SELECT 1 FROM player_profiles AS p WHERE p.user_id = u.clerk_id
+		  )
+	`, clerkID); err != nil {
+		log.Printf("reconcile player onboarding state: %v", err)
+		http.Error(w, "Account state could not be loaded.", http.StatusInternalServerError)
+		return
+	}
+	var state authSessionState
+	err := s.db.QueryRow(r.Context(), `
+		SELECT clerk_id, COALESCE(email, ''), role, onboarded
+		FROM users
+		WHERE clerk_id = $1
+	`, clerkID).Scan(&state.ClerkID, &state.Email, &state.Role, &state.Onboarded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "Account setup is still syncing. Please try again.", http.StatusConflict)
+		return
+	}
+	if err != nil {
+		log.Printf("load auth session state: %v", err)
+		http.Error(w, "Account state could not be loaded.", http.StatusInternalServerError)
+		return
+	}
+	state.RedirectTo = roleRedirect(state.Role, state.Onboarded)
+	writeJSON(w, http.StatusOK, state)
+}
+
 func (s *server) profile(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -217,7 +797,7 @@ func (s *server) getProfile(w http.ResponseWriter, r *http.Request) {
 		SELECT full_name, COALESCE(nickname, ''), COALESCE(date_of_birth::TEXT, ''),
 			COALESCE(phone_number, ''), COALESCE(guardian_name, ''), COALESCE(guardian_phone, ''),
 			guardian_consent, age_group, country, city, gender,
-			primary_position, preferred_foot, playing_level, years_playing,
+			primary_position, COALESCE(position_detail, ''), preferred_foot, playing_level, years_playing,
 			COALESCE(bio, ''), playing_style, strengths, COALESCE(ambitions, ''),
 			languages, COALESCE(avatar_key, '')
 		FROM player_profiles
@@ -226,7 +806,7 @@ func (s *server) getProfile(w http.ResponseWriter, r *http.Request) {
 		&profile.FullName, &profile.Nickname, &profile.DateOfBirth, &profile.PhoneNumber,
 		&profile.GuardianName, &profile.GuardianPhone, &profile.GuardianConsent,
 		&profile.AgeGroup, &profile.Country,
-		&profile.City, &profile.Gender, &profile.PrimaryPosition, &profile.PreferredFoot,
+		&profile.City, &profile.Gender, &profile.PrimaryPosition, &profile.PositionDetail, &profile.PreferredFoot,
 		&profile.PlayingLevel, &profile.YearsPlaying, &profile.Bio, &profile.PlayingStyle,
 		&profile.Strengths, &profile.Ambitions, &profile.Languages, &profile.AvatarKey,
 	)
@@ -257,18 +837,270 @@ type profileResponse struct {
 	AvatarURL string `json:"avatarUrl"`
 }
 
-func (s *server) upsertProfile(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-	var profile playerProfile
+func (s *server) lookupPreRegisteredPlayer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rawUUID := strings.TrimPrefix(r.URL.Path, "/api/player/pre-registration/")
+	playerUUID, err := normalizePreRegisteredPlayerUUID(rawUUID)
+	if err != nil {
+		http.Error(w, "Enter a valid ELE UUID.", http.StatusBadRequest)
+		return
+	}
+
+	var displayName, position, squadName string
+	err = s.db.QueryRow(r.Context(), `
+		SELECT u.display_name, COALESCE(u.position, ''), s.name
+		FROM users u
+		JOIN squad_memberships sm ON sm.user_id = u.id
+		JOIN squads s ON s.id = sm.squad_id
+		WHERE u.player_uuid = $1
+		  AND u.role = 'PLAYER'
+		  AND u.is_roster_placeholder = TRUE
+		  AND sm.status = 'ACTIVE'
+		  AND sm.role IN ('PLAYER', 'CAPTAIN')
+		ORDER BY sm.joined_at
+		LIMIT 1
+	`, playerUUID).Scan(&displayName, &position, &squadName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "No unclaimed player was found with that ELE UUID.", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("look up pre-registered player: %v", err)
+		http.Error(w, "Player identity could not be checked.", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"playerUuid":  playerUUID,
+		"displayName": displayName,
+		"position":    position,
+		"squadName":   squadName,
+	})
+}
+
+func (s *server) lookupRosterClaim(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var input struct {
+		ClaimCode string `json:"claimCode"`
+	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&profile); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if err := decoder.Decode(&input); err != nil {
+		http.Error(w, "invalid claim code request", http.StatusBadRequest)
 		return
 	}
 	var extra any
 	if decoder.Decode(&extra) != io.EOF {
 		http.Error(w, "request body must contain one JSON object", http.StatusBadRequest)
+		return
+	}
+	claimCode := strings.TrimSpace(input.ClaimCode)
+	if len(claimCode) < 20 || len(claimCode) > 100 {
+		http.Error(w, "enter a valid player claim code", http.StatusBadRequest)
+		return
+	}
+	clerkID, ok := r.Context().Value(userIDKey{}).(string)
+	if !ok {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return
+	}
+
+	var role string
+	var onboarded bool
+	err := s.db.QueryRow(r.Context(), `
+		SELECT role, onboarded FROM users WHERE clerk_id = $1
+	`, clerkID).Scan(&role, &onboarded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "account setup is still syncing", http.StatusConflict)
+		return
+	}
+	if err != nil {
+		log.Printf("verify player claim account: %v", err)
+		http.Error(w, "player claim could not be checked", http.StatusInternalServerError)
+		return
+	}
+	if role != "PLAYER" {
+		http.Error(w, "only player accounts can use a player claim code", http.StatusForbidden)
+		return
+	}
+	if onboarded {
+		http.Error(w, "player onboarding is already complete", http.StatusConflict)
+		return
+	}
+
+	var claim struct {
+		FullName        string `json:"fullName"`
+		PrimaryPosition string `json:"primaryPosition"`
+		PositionDetail  string `json:"positionDetail"`
+		SquadID         string `json:"squadId"`
+		SquadName       string `json:"squadName"`
+		SquadCode       string `json:"squadCode"`
+	}
+	err = s.db.QueryRow(r.Context(), `
+		SELECT c.display_name, c.primary_position, c.position_detail,
+		       c.squad_id::text, s.name, s.squad_code
+		FROM squad_roster_claims c
+		JOIN squads s ON s.id = c.squad_id
+		WHERE c.claim_code_hash = $1
+		  AND c.status = 'PENDING'
+		  AND c.expires_at > NOW()
+	`, rosterClaimCodeHash(claimCode)).Scan(
+		&claim.FullName, &claim.PrimaryPosition, &claim.PositionDetail,
+		&claim.SquadID, &claim.SquadName, &claim.SquadCode,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		http.Error(w, "player claim code is invalid, expired, or already used", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("lookup player roster claim: %v", err)
+		http.Error(w, "player claim could not be checked", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, claim)
+}
+
+func rosterClaimCodeHash(code string) string {
+	hash := sha256.Sum256([]byte(strings.TrimSpace(code)))
+	return hex.EncodeToString(hash[:])
+}
+
+func transferPreRegisteredPlayerData(
+	ctx context.Context,
+	tx pgx.Tx,
+	accountID string,
+	placeholderID string,
+) error {
+	updates := []struct {
+		name  string
+		query string
+	}{
+		{name: "squad membership", query: `UPDATE squad_memberships SET user_id = $1 WHERE user_id = $2`},
+		{name: "match statistics", query: `UPDATE player_match_ratings SET player_id = $1, user_id = $1 WHERE player_id = $2`},
+		{name: "career history", query: `UPDATE career_history SET player_id = $1 WHERE player_id = $2`},
+		{name: "transfer offers", query: `UPDATE squad_transfer_offers SET player_id = $1 WHERE player_id = $2`},
+	}
+	for _, update := range updates {
+		if _, err := tx.Exec(ctx, update.query, accountID, placeholderID); err != nil {
+			return fmt.Errorf("transfer %s: %w", update.name, err)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE training_attendance AS account_attendance
+		SET player_rsvp = CASE
+				WHEN account_attendance.player_rsvp IN ('NO_RESPONSE', 'NOT_RESPONDED')
+				 AND placeholder_attendance.player_rsvp NOT IN ('NO_RESPONSE', 'NOT_RESPONDED')
+				THEN placeholder_attendance.player_rsvp
+				ELSE account_attendance.player_rsvp
+			END,
+			player_reason = COALESCE(account_attendance.player_reason, placeholder_attendance.player_reason),
+			rsvp_updated_at = GREATEST(
+				account_attendance.rsvp_updated_at,
+				placeholder_attendance.rsvp_updated_at
+			),
+			coach_status = CASE
+				WHEN account_attendance.coach_status = 'UNVERIFIED'
+				THEN placeholder_attendance.coach_status
+				ELSE account_attendance.coach_status
+			END,
+			verified_by_coach_id = CASE
+				WHEN account_attendance.coach_status = 'UNVERIFIED'
+				THEN placeholder_attendance.verified_by_coach_id
+				ELSE account_attendance.verified_by_coach_id
+			END,
+			verified_at = GREATEST(
+				account_attendance.verified_at,
+				placeholder_attendance.verified_at
+			)
+		FROM training_attendance AS placeholder_attendance
+		WHERE account_attendance.user_id = $1
+		  AND placeholder_attendance.user_id = $2
+		  AND account_attendance.session_id = placeholder_attendance.session_id
+	`, accountID, placeholderID); err != nil {
+		return fmt.Errorf("merge training attendance: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM training_attendance AS placeholder_attendance
+		USING training_attendance AS account_attendance
+		WHERE placeholder_attendance.user_id = $2
+		  AND account_attendance.user_id = $1
+		  AND account_attendance.session_id = placeholder_attendance.session_id
+	`, accountID, placeholderID); err != nil {
+		return fmt.Errorf("remove duplicate training attendance: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE training_attendance SET user_id = $1 WHERE user_id = $2
+	`, accountID, placeholderID); err != nil {
+		return fmt.Errorf("transfer training attendance: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM squad_invites AS placeholder_invite
+		USING squad_invites AS account_invite
+		WHERE placeholder_invite.player_user_id = $2
+		  AND account_invite.player_user_id = $1
+		  AND placeholder_invite.squad_id = account_invite.squad_id
+		  AND placeholder_invite.status = 'PENDING'
+		  AND account_invite.status = 'PENDING'
+	`, accountID, placeholderID); err != nil {
+		return fmt.Errorf("remove duplicate pending squad invites: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE squad_invites SET player_user_id = $1 WHERE player_user_id = $2
+	`, accountID, placeholderID); err != nil {
+		return fmt.Errorf("transfer squad invites: %w", err)
+	}
+	return nil
+}
+
+func decodePlayerProfile(body io.Reader) (playerProfile, error) {
+	var profile playerProfile
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&profile); err != nil {
+		return profile, fmt.Errorf("decode profile JSON: %w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return profile, errors.New("request body must contain one JSON object")
+		}
+		return profile, fmt.Errorf("decode trailing profile data: %w", err)
+	}
+	return profile, nil
+}
+
+func (s *server) upsertProfile(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	profile, err := decodePlayerProfile(r.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "profile request exceeds the 16 KB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid profile request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	profile.ClaimCode = strings.TrimSpace(profile.ClaimCode)
+	profile.PlayerUUID = strings.TrimSpace(profile.PlayerUUID)
+	if profile.PlayerUUID != "" {
+		normalizedPlayerUUID, normalizeErr := normalizePreRegisteredPlayerUUID(profile.PlayerUUID)
+		if normalizeErr != nil {
+			http.Error(w, "enter a valid coach-issued ELE UUID", http.StatusUnprocessableEntity)
+			return
+		}
+		profile.PlayerUUID = normalizedPlayerUUID
+	}
+	if profile.PlayerUUID != "" && profile.ClaimCode != "" {
+		http.Error(w, "use either a coach-issued ELE UUID or a squad claim code, not both", http.StatusUnprocessableEntity)
 		return
 	}
 	if err := validateProfile(profile); err != nil {
@@ -281,31 +1113,238 @@ func (s *server) upsertProfile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
-	_, err := s.db.Exec(r.Context(), `
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		log.Printf("begin player onboarding transaction: %v", err)
+		http.Error(w, "profile could not be saved", http.StatusInternalServerError)
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var internalUserID string
+	var role string
+	var onboarded bool
+	var currentPlayerUUID *string
+	var currentIsPlaceholder bool
+	err = tx.QueryRow(r.Context(), `
+		SELECT id::text, role, onboarded, player_uuid, is_roster_placeholder
+		FROM users WHERE clerk_id = $1 FOR UPDATE
+	`, userID).Scan(&internalUserID, &role, &onboarded, &currentPlayerUUID, &currentIsPlaceholder)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && role != "PLAYER") {
+		http.Error(w, "Only player accounts can create a player profile", http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		log.Printf("verify player onboarding role: %v", err)
+		http.Error(w, "profile could not be saved", http.StatusInternalServerError)
+		return
+	}
+
+	if profile.PlayerUUID != "" {
+		alreadyClaimed := !currentIsPlaceholder &&
+			currentPlayerUUID != nil &&
+			strings.EqualFold(*currentPlayerUUID, profile.PlayerUUID)
+		if !alreadyClaimed {
+			if onboarded {
+				http.Error(w, "player onboarding is already complete", http.StatusConflict)
+				return
+			}
+
+			var placeholderID string
+			err = tx.QueryRow(r.Context(), `
+				SELECT id::text
+				FROM users
+				WHERE player_uuid = $1
+				  AND role = 'PLAYER'
+				  AND is_roster_placeholder = TRUE
+				FOR UPDATE
+			`, profile.PlayerUUID).Scan(&placeholderID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				http.Error(w, "coach-issued ELE UUID is invalid or already claimed", http.StatusConflict)
+				return
+			}
+			if err != nil {
+				log.Printf("load pre-registered player during onboarding: %v", err)
+				http.Error(w, "player identity could not be linked", http.StatusInternalServerError)
+				return
+			}
+
+			var hasActiveMembership bool
+			err = tx.QueryRow(r.Context(), `
+				SELECT EXISTS (
+					SELECT 1 FROM squad_memberships
+					WHERE user_id = $1::uuid AND status = 'ACTIVE'
+				)
+			`, internalUserID).Scan(&hasActiveMembership)
+			if err != nil {
+				log.Printf("check current player squad membership: %v", err)
+				http.Error(w, "player identity could not be linked", http.StatusInternalServerError)
+				return
+			}
+			if hasActiveMembership {
+				http.Error(w, "account already has an active squad membership", http.StatusConflict)
+				return
+			}
+
+			if err := transferPreRegisteredPlayerData(r.Context(), tx, internalUserID, placeholderID); err != nil {
+				log.Printf("transfer coach-created player data: %v", err)
+				http.Error(w, "player squad and statistics could not be linked", http.StatusConflict)
+				return
+			}
+			tag, err := tx.Exec(r.Context(), `
+				DELETE FROM users WHERE id = $1::uuid AND is_roster_placeholder = TRUE
+			`, placeholderID)
+			if err != nil {
+				log.Printf("remove claimed player placeholder: %v", err)
+				http.Error(w, "player identity could not be linked", http.StatusConflict)
+				return
+			}
+			if tag.RowsAffected() != 1 {
+				http.Error(w, "coach-issued ELE UUID is invalid or already claimed", http.StatusConflict)
+				return
+			}
+			if _, err := tx.Exec(r.Context(), `
+				UPDATE users
+				SET player_uuid = $2, updated_at = NOW()
+				WHERE id = $1::uuid AND clerk_id = $3 AND role = 'PLAYER'
+			`, internalUserID, profile.PlayerUUID, userID); err != nil {
+				log.Printf("assign coach-issued player UUID: %v", err)
+				http.Error(w, "player identity could not be linked", http.StatusConflict)
+				return
+			}
+		}
+	}
+
+	claimID := ""
+	claimSquadID := ""
+	claimMembershipType := ""
+	claimAlreadyUsedByPlayer := false
+	if profile.ClaimCode != "" {
+		var claimStatus string
+		var claimedByUserID string
+		var claimIsUnexpired bool
+		err = tx.QueryRow(r.Context(), `
+			SELECT id::text, squad_id::text, membership_type, status,
+			       COALESCE(claimed_by_user_id::text, ''), expires_at > NOW()
+			FROM squad_roster_claims
+			WHERE claim_code_hash = $1
+			FOR UPDATE
+		`, rosterClaimCodeHash(profile.ClaimCode)).Scan(
+			&claimID, &claimSquadID, &claimMembershipType, &claimStatus,
+			&claimedByUserID, &claimIsUnexpired,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, "player claim code is invalid or has expired", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			log.Printf("load player roster claim: %v", err)
+			http.Error(w, "profile could not be saved", http.StatusInternalServerError)
+			return
+		}
+		claimAlreadyUsedByPlayer = claimStatus == "CLAIMED" && claimedByUserID == internalUserID
+		if !claimAlreadyUsedByPlayer && (claimStatus != "PENDING" || !claimIsUnexpired) {
+			http.Error(w, "player claim code is invalid, expired, or already used", http.StatusConflict)
+			return
+		}
+		if onboarded && !claimAlreadyUsedByPlayer {
+			http.Error(w, "player onboarding is already complete", http.StatusConflict)
+			return
+		}
+		if !claimAlreadyUsedByPlayer {
+			var hasActiveMembership bool
+			err = tx.QueryRow(r.Context(), `
+				SELECT EXISTS (
+					SELECT 1 FROM squad_memberships
+					WHERE user_id = $1::uuid
+					  AND membership_type = $2
+					  AND status = 'ACTIVE'
+				)
+			`, internalUserID, claimMembershipType).Scan(&hasActiveMembership)
+			if err != nil {
+				log.Printf("check existing player squad membership: %v", err)
+				http.Error(w, "profile could not be saved", http.StatusInternalServerError)
+				return
+			}
+			if hasActiveMembership {
+				http.Error(w, "player already has an active squad in this membership category", http.StatusConflict)
+				return
+			}
+		}
+	}
+
+	_, err = tx.Exec(r.Context(), `
 		INSERT INTO player_profiles
-			(user_id, full_name, nickname, age_group, country, city, gender, primary_position,
+			(user_id, full_name, nickname, age_group, country, city, gender, primary_position, position_detail,
 			 preferred_foot, playing_level, years_playing, bio, playing_style, strengths, ambitions, languages, avatar_key,
 			 date_of_birth, phone_number, guardian_name, guardian_phone, guardian_consent)
-		VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8, $9, $10, $11, NULLIF($12, ''), $13, $14, NULLIF($15, ''), $16, NULLIF($17, ''),
-			NULLIF($18, '')::DATE, NULLIF($19, ''), NULLIF($20, ''), NULLIF($21, ''), $22)
+		VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8, NULLIF($9, ''), $10, $11, $12, NULLIF($13, ''), $14, $15, NULLIF($16, ''), $17, NULLIF($18, ''),
+			NULLIF($19, '')::DATE, NULLIF($20, ''), NULLIF($21, ''), NULLIF($22, ''), $23)
 		ON CONFLICT (user_id) DO UPDATE SET
 			full_name = EXCLUDED.full_name, nickname = EXCLUDED.nickname, age_group = EXCLUDED.age_group,
 			country = EXCLUDED.country, city = EXCLUDED.city, gender = EXCLUDED.gender,
-			primary_position = EXCLUDED.primary_position, preferred_foot = EXCLUDED.preferred_foot,
+			primary_position = EXCLUDED.primary_position, position_detail = EXCLUDED.position_detail,
+			preferred_foot = EXCLUDED.preferred_foot,
 			playing_level = EXCLUDED.playing_level, years_playing = EXCLUDED.years_playing,
 			bio = EXCLUDED.bio, playing_style = EXCLUDED.playing_style, strengths = EXCLUDED.strengths,
 			ambitions = EXCLUDED.ambitions, languages = EXCLUDED.languages, avatar_key = EXCLUDED.avatar_key,
-			date_of_birth = EXCLUDED.date_of_birth, phone_number = EXCLUDED.phone_number,
+			date_of_birth = EXCLUDED.date_of_birth,
+			phone_number = EXCLUDED.phone_number,
 			guardian_name = EXCLUDED.guardian_name, guardian_phone = EXCLUDED.guardian_phone,
 			guardian_consent = EXCLUDED.guardian_consent, updated_at = NOW()
 	`, userID, profile.FullName, profile.Nickname, profile.AgeGroup, profile.Country, profile.City,
-		profile.Gender, profile.PrimaryPosition, profile.PreferredFoot, profile.PlayingLevel,
+		profile.Gender, profile.PrimaryPosition, profile.PositionDetail, profile.PreferredFoot, profile.PlayingLevel,
 		profile.YearsPlaying, profile.Bio, profile.PlayingStyle, profile.Strengths, profile.Ambitions,
 		profile.Languages, profile.AvatarKey, profile.DateOfBirth, profile.PhoneNumber,
 		profile.GuardianName, profile.GuardianPhone, profile.GuardianConsent)
 	if err != nil {
 		log.Printf("save player profile: %v", err)
 		http.Error(w, "profile could not be saved", http.StatusInternalServerError)
+		return
+	}
+	position := profile.PositionDetail
+	if position == "" {
+		position = profile.PrimaryPosition
+	}
+	if _, err := tx.Exec(r.Context(), `
+		UPDATE users
+		SET onboarded = TRUE, display_name = $2, position = $3,
+			pre_registered_name = FALSE, updated_at = NOW()
+		WHERE clerk_id = $1 AND role = 'PLAYER'
+	`, userID, profile.FullName, position); err != nil {
+		log.Printf("mark player onboarding complete: %v", err)
+		http.Error(w, "profile could not be saved", http.StatusInternalServerError)
+		return
+	}
+	if profile.ClaimCode != "" && !claimAlreadyUsedByPlayer {
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO squad_memberships (
+				user_id, squad_id, role, membership_type, status, joined_at
+			)
+			VALUES ($1::uuid, $2::uuid, 'PLAYER', $3, 'ACTIVE', NOW())
+		`, internalUserID, claimSquadID, claimMembershipType); err != nil {
+			log.Printf("create claimed player squad membership: %v", err)
+			http.Error(w, "player could not be added to the squad", http.StatusConflict)
+			return
+		}
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE squad_roster_claims
+			SET status = 'CLAIMED', claimed_by_user_id = $2::uuid, claimed_at = NOW()
+			WHERE id = $1::uuid AND status = 'PENDING'
+		`, claimID, internalUserID); err != nil {
+			log.Printf("mark player roster claim as used: %v", err)
+			http.Error(w, "player claim could not be completed", http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		log.Printf("commit player onboarding: %v", err)
+		http.Error(w, "profile could not be saved", http.StatusInternalServerError)
+		return
+	}
+	if err := s.setClerkPublicMetadata(r.Context(), userID, "PLAYER", true); err != nil {
+		log.Printf("sync player onboarding metadata: %v", err)
+		http.Error(w, "Profile saved, but account status could not be synchronized. Please retry.", http.StatusBadGateway)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"message": "profile saved"})
@@ -383,10 +1422,13 @@ func validateProfile(p playerProfile) error {
 	if len(p.City) < 1 || len(p.City) > 80 || !utf8.ValidString(p.City) {
 		return fmt.Errorf("city must be between 1 and 80 characters")
 	}
-	for field, value := range map[string]string{"ageGroup": p.AgeGroup, "gender": p.Gender, "primaryPosition": p.PrimaryPosition, "preferredFoot": p.PreferredFoot, "playingLevel": p.PlayingLevel, "yearsPlaying": p.YearsPlaying} {
+	for field, value := range map[string]string{"ageGroup": p.AgeGroup, "gender": p.Gender, "primaryPosition": p.PrimaryPosition, "positionDetail": p.PositionDetail, "preferredFoot": p.PreferredFoot, "playingLevel": p.PlayingLevel, "yearsPlaying": p.YearsPlaying} {
 		if !allowedValues[field][value] {
 			return fmt.Errorf("invalid %s", field)
 		}
+	}
+	if len(p.ClaimCode) > 100 {
+		return fmt.Errorf("claimCode is too long")
 	}
 	if len(p.Nickname) > 40 || len(p.Country) > 60 || len(p.Bio) > 200 || len(p.Ambitions) > 320 {
 		return fmt.Errorf("one or more profile fields are too long")
@@ -761,7 +1803,7 @@ func (s *server) publicPlayer(w http.ResponseWriter, r *http.Request) {
 	err := s.db.QueryRow(r.Context(), `
 		SELECT id::TEXT, display_name, username, COALESCE(position,''),
 			COALESCE(avatar_url,''), stats_privacy, followers_count, following_count
-		FROM users WHERE player_uuid=$1
+		FROM users WHERE player_uuid=$1 AND is_roster_placeholder = FALSE
 	`, playerUUID).Scan(&userID, &displayName, &username, &position, &avatarURL, &statsPrivacy, &followersCount, &followingCount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, "player not found", http.StatusNotFound)
@@ -1076,7 +2118,17 @@ func (s *server) messages(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		rows, err := s.db.Query(r.Context(), `
-			SELECT c.id::TEXT, c.kind, COALESCE(s.name,'Direct Message'),
+			SELECT c.id::TEXT, c.kind,
+				CASE
+					WHEN c.kind = 'SQUAD_GROUP' THEN COALESCE(s.name, 'Squad Group')
+					ELSE COALESCE((
+						SELECT u.display_name
+						FROM conversation_members cm2
+						JOIN users u ON u.id = cm2.user_id
+						WHERE cm2.conversation_id = c.id AND cm2.user_id <> $1::UUID
+						LIMIT 1
+					), 'Direct Message')
+				END AS title,
 				COALESCE((SELECT body FROM messages m WHERE m.conversation_id=c.id ORDER BY created_at DESC LIMIT 1),''),
 				COALESCE((SELECT created_at::TEXT FROM messages m WHERE m.conversation_id=c.id ORDER BY created_at DESC LIMIT 1),'')
 			FROM conversations c
@@ -1119,24 +2171,38 @@ func (s *server) messages(w http.ResponseWriter, r *http.Request) {
 		conversationID := input.ConversationID
 		if conversationID == "" && input.PlayerUUID != "" {
 			var targetID string
-			if err := s.db.QueryRow(r.Context(), `SELECT id::TEXT FROM users WHERE player_uuid=$1`, input.PlayerUUID).Scan(&targetID); err != nil {
+			if err := s.db.QueryRow(r.Context(), `
+				SELECT id::TEXT FROM users
+				WHERE player_uuid=$1 OR clerk_id=$1 OR id::TEXT=$1
+				LIMIT 1
+			`, input.PlayerUUID).Scan(&targetID); err != nil {
 				http.Error(w, "player not found", http.StatusNotFound)
 				return
 			}
+			// Reuse existing DIRECT conversation if one already exists
 			err := s.db.QueryRow(r.Context(), `
-				INSERT INTO conversations(kind) VALUES('DIRECT') RETURNING id::TEXT
-			`).Scan(&conversationID)
+				SELECT c.id::TEXT
+				FROM conversations c
+				JOIN conversation_members m1 ON m1.conversation_id=c.id AND m1.user_id=$1::UUID
+				JOIN conversation_members m2 ON m2.conversation_id=c.id AND m2.user_id=$2::UUID
+				WHERE c.kind='DIRECT'
+				LIMIT 1
+			`, userID, targetID).Scan(&conversationID)
 			if err != nil {
-				http.Error(w, "conversation could not be created", http.StatusInternalServerError)
-				return
-			}
-			if _, err := s.db.Exec(r.Context(), `
-				INSERT INTO conversation_members(conversation_id,user_id)
-				SELECT $1::UUID, id FROM users WHERE id=$2::UUID OR id=$3::UUID
-				ON CONFLICT DO NOTHING
-			`, conversationID, userID, targetID); err != nil {
-				http.Error(w, "conversation could not be created", http.StatusInternalServerError)
-				return
+				if err := s.db.QueryRow(r.Context(), `
+					INSERT INTO conversations(kind) VALUES('DIRECT') RETURNING id::TEXT
+				`).Scan(&conversationID); err != nil {
+					http.Error(w, "conversation could not be created", http.StatusInternalServerError)
+					return
+				}
+				if _, err := s.db.Exec(r.Context(), `
+					INSERT INTO conversation_members(conversation_id,user_id)
+					SELECT $1::UUID, id FROM users WHERE id=$2::UUID OR id=$3::UUID
+					ON CONFLICT DO NOTHING
+				`, conversationID, userID, targetID); err != nil {
+					http.Error(w, "conversation could not be created", http.StatusInternalServerError)
+					return
+				}
 			}
 		}
 		if conversationID == "" {
@@ -1626,6 +2692,7 @@ func (s *server) ensureElevenUser(w http.ResponseWriter, r *http.Request) {
 			Username     string `json:"username"`
 			DisplayName  string `json:"displayName"`
 			Position     string `json:"position"`
+			AvatarURL    string `json:"avatarUrl"`
 			DarkMode     *bool  `json:"darkMode"`
 			StatsPrivacy string `json:"statsPrivacy"`
 		}
@@ -1647,13 +2714,19 @@ func (s *server) ensureElevenUser(w http.ResponseWriter, r *http.Request) {
 		if input.DarkMode != nil {
 			darkMode = *input.DarkMode
 		}
-		_, err := s.db.Exec(r.Context(), `
+		result, err := s.db.Exec(r.Context(), `
 			UPDATE users SET username=$2, display_name=$3,
-				position=NULLIF($4,''), dark_mode=$5, stats_privacy=$6, updated_at=NOW()
-			WHERE clerk_id=$1
-		`, clerkID, input.Username, input.DisplayName, strings.TrimSpace(input.Position), darkMode, input.StatsPrivacy)
+				position=NULLIF($4,''),
+				avatar_url=CASE WHEN $5 <> '' THEN $5 ELSE avatar_url END,
+				dark_mode=$6, stats_privacy=$7, updated_at=NOW()
+			WHERE clerk_id=$1 AND role='PLAYER'
+		`, clerkID, input.Username, input.DisplayName, strings.TrimSpace(input.Position), strings.TrimSpace(input.AvatarURL), darkMode, input.StatsPrivacy)
 		if err != nil {
 			http.Error(w, "settings could not be saved", http.StatusUnprocessableEntity)
+			return
+		}
+		if result.RowsAffected() == 0 {
+			http.Error(w, "Player account not found", http.StatusForbidden)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"saved": true})
@@ -1663,33 +2736,30 @@ func (s *server) ensureElevenUser(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	var id, playerUUID, username, displayName, position, avatarURL string
+	var id, username, displayName, position, avatarURL, role string
+	var playerUUID *string
+	var onboarded bool
 	var followersCount, followingCount int64
 	var darkMode bool
 	var statsPrivacy string
 	err := s.db.QueryRow(r.Context(), `
 		SELECT id::TEXT, player_uuid, username, display_name,
 			COALESCE(position, ''), COALESCE(avatar_url, ''),
-			followers_count, following_count, dark_mode, stats_privacy
+			followers_count, following_count, dark_mode, stats_privacy,
+			role, onboarded
 		FROM users WHERE clerk_id=$1
 	`, clerkID).Scan(&id, &playerUUID, &username, &displayName, &position, &avatarURL,
-		&followersCount, &followingCount, &darkMode, &statsPrivacy)
+		&followersCount, &followingCount, &darkMode, &statsPrivacy, &role, &onboarded)
 	if errors.Is(err, pgx.ErrNoRows) {
-		playerUUID, err = s.createElevenUser(r.Context(), clerkID, "", "", "")
-		if err != nil {
-			http.Error(w, "Eleven profile could not be created", http.StatusInternalServerError)
-			return
-		}
-		err = s.db.QueryRow(r.Context(), `
-			SELECT id::TEXT, player_uuid, username, display_name,
-				COALESCE(position, ''), COALESCE(avatar_url, ''),
-				followers_count, following_count, dark_mode, stats_privacy
-			FROM users WHERE clerk_id=$1
-		`, clerkID).Scan(&id, &playerUUID, &username, &displayName, &position, &avatarURL,
-			&followersCount, &followingCount, &darkMode, &statsPrivacy)
+		http.Error(w, "Account setup is still syncing. Please try again.", http.StatusConflict)
+		return
 	}
 	if err != nil {
 		http.Error(w, "Eleven profile could not be loaded", http.StatusInternalServerError)
+		return
+	}
+	if role != "PLAYER" {
+		http.Error(w, "This account does not have a player profile", http.StatusForbidden)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1697,40 +2767,8 @@ func (s *server) ensureElevenUser(w http.ResponseWriter, r *http.Request) {
 		"displayName": displayName, "position": position, "avatarUrl": avatarURL,
 		"followersCount": followersCount, "followingCount": followingCount,
 		"darkMode": darkMode, "statsPrivacy": statsPrivacy,
+		"role": role, "onboarded": onboarded,
 	})
-}
-
-func (s *server) createElevenUser(ctx context.Context, clerkID, username, displayName, avatarURL string) (string, error) {
-	if strings.TrimSpace(username) == "" {
-		username = "eleven_" + strings.ToLower(strings.ReplaceAll(clerkID, "_", ""))
-	}
-	if len(username) > 80 {
-		username = username[:80]
-	}
-	if strings.TrimSpace(displayName) == "" {
-		displayName = "ELEVEN Player"
-	}
-	for attempt := 0; attempt < 12; attempt++ {
-		var numberBytes [8]byte
-		if _, err := rand.Read(numberBytes[:]); err != nil {
-			return "", err
-		}
-		n := 30000 + int(binary.LittleEndian.Uint64(numberBytes[:])%70000)
-		playerUUID := fmt.Sprintf("ELE%d", n)
-		_, err := s.db.Exec(ctx, `
-			INSERT INTO users(clerk_id, player_uuid, username, display_name, avatar_url)
-			VALUES($1,$2,$3,$4,NULLIF($5,''))
-			ON CONFLICT(clerk_id) DO UPDATE SET
-				username=EXCLUDED.username,
-				display_name=EXCLUDED.display_name,
-				avatar_url=EXCLUDED.avatar_url,
-				updated_at=NOW()
-		`, clerkID, playerUUID, username, displayName, avatarURL)
-		if err == nil {
-			return playerUUID, nil
-		}
-	}
-	return "", fmt.Errorf("could not generate a unique ELE player UUID")
 }
 
 func (s *server) clerkWebhook(w http.ResponseWriter, r *http.Request) {
@@ -1749,17 +2787,8 @@ func (s *server) clerkWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var event struct {
-		Type string `json:"type"`
-		Data struct {
-			ID             string `json:"id"`
-			Username       string `json:"username"`
-			FirstName      string `json:"first_name"`
-			LastName       string `json:"last_name"`
-			ImageURL       string `json:"image_url"`
-			EmailAddresses []struct {
-				EmailAddress string `json:"email_address"`
-			} `json:"email_addresses"`
-		} `json:"data"`
+		Type string    `json:"type"`
+		Data clerkUser `json:"data"`
 	}
 	if err := json.Unmarshal(body, &event); err != nil {
 		http.Error(w, "invalid webhook event", http.StatusBadRequest)
@@ -1767,17 +2796,9 @@ func (s *server) clerkWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	switch event.Type {
 	case "user.created", "user.updated":
-		username := strings.TrimSpace(event.Data.Username)
-		if username == "" && len(event.Data.EmailAddresses) > 0 {
-			username = strings.Split(event.Data.EmailAddresses[0].EmailAddress, "@")[0]
-		}
-		displayName := strings.TrimSpace(strings.Join([]string{event.Data.FirstName, event.Data.LastName}, " "))
-		if displayName == "" {
-			displayName = username
-		}
-		if _, err := s.createElevenUser(r.Context(), event.Data.ID, username, displayName, event.Data.ImageURL); err != nil {
+		if _, err := s.syncClerkIdentity(r.Context(), event.Data); err != nil {
 			log.Printf("sync Clerk user: %v", err)
-			http.Error(w, "user could not be synchronized", http.StatusInternalServerError)
+			http.Error(w, "user could not be synchronized", http.StatusServiceUnavailable)
 			return
 		}
 	case "user.deleted":

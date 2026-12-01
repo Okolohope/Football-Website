@@ -1,9 +1,12 @@
 import { NavLink, Outlet } from "react-router-dom";
+import { ElevnAdSlot } from "./ElevnAdSlot";
 
 const navigation = [
   ["feed", "⌂", "Home"],
   ["stats", "↗", "Stats"],
+  ["squad", "🛡", "My Squad"],
   ["training", "✓", "Training"],
+  ["tournaments", "⚽", "Matches"],
   ["messages", "◫", "Messages"],
   ["settings", "⚙", "Settings"],
 ];
@@ -11,10 +14,10 @@ const navigation = [
 export default function ElevenAppShell() {
   return (
     <div className="eleven-shell">
+      <ElevnAdSlot placement="SPLASH_POPUP" />
       <aside className="eleven-sidebar" aria-label="Primary navigation">
         <NavLink className="eleven-brand" to="/feed" aria-label="ELEVEN home">
-          <span>11</span>
-          <strong>ELEVEN</strong>
+          <img src="/eleven-wordmark.png" alt="" />
         </NavLink>
         <nav>
           {navigation.map(([path, icon, label]) => (

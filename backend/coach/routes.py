@@ -1,7 +1,10 @@
 import logging
+import secrets
 from typing import Annotated
+from urllib.parse import quote
 from uuid import UUID
 
+import httpx
 import psycopg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from psycopg.errors import UniqueViolation, UndefinedTable
@@ -104,6 +107,86 @@ def _get_authenticated_coach_id(connection, clerk_user_id: str):
             detail="Coach profile not found",
         )
     return coach_row["id"]
+
+
+def _get_authenticated_user_id(connection, clerk_user_id: str):
+    user_row = connection.execute(
+        """
+        SELECT u.id
+        FROM users u
+        JOIN coaches c ON c.clerk_user_id = u.clerk_id
+        WHERE u.clerk_id = %s AND u.role = 'COACH'
+        """,
+        (clerk_user_id,),
+    ).fetchone()
+    if not user_row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Coach account not found",
+        )
+    return user_row["id"]
+
+
+def _ensure_coach_profile(connection, user_id, city: str | None) -> None:
+    existing = connection.execute(
+        "SELECT id FROM coach_profiles WHERE user_id = %s",
+        (user_id,),
+    ).fetchone()
+    if existing:
+        return
+
+    for _ in range(80):
+        coach_uuid = f"ELC-{secrets.randbelow(9000) + 1000}"
+        profile = connection.execute(
+            """
+            INSERT INTO coach_profiles (user_id, coach_uuid, coach_type, region_state)
+            VALUES (%s, %s, 'HEAD_COACH', %s)
+            ON CONFLICT (coach_uuid) DO NOTHING
+            RETURNING id
+            """,
+            (user_id, coach_uuid, city),
+        ).fetchone()
+        if profile:
+            return
+
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="A unique coach profile code could not be generated",
+    )
+
+
+async def _sync_clerk_onboarding(request: Request, clerk_user_id: str) -> None:
+    settings = request.app.state.settings
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.patch(
+                "https://api.clerk.com/v1/users/"
+                f"{quote(clerk_user_id, safe='')}/metadata",
+                headers={
+                    "Authorization": (
+                        f"Bearer {settings.clerk_secret_key.get_secret_value()}"
+                    ),
+                },
+                json={
+                    "public_metadata": {
+                        "role": "COACH",
+                        "onboarded": True,
+                    },
+                },
+            )
+            response.raise_for_status()
+    except httpx.HTTPError as error:
+        logger.error(
+            "Could not synchronize Clerk coach onboarding metadata",
+            exc_info=error,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Your team was saved, but account status could not be "
+                "synchronized. Please retry."
+            ),
+        ) from error
 
 
 @router.post(
@@ -545,6 +628,7 @@ async def onboard_coach(
     city_location: Annotated[str, Form(alias="cityLocation")],
     home_ground_pitch: Annotated[str, Form(alias="homeGroundPitch")],
     age_group: Annotated[str, Form(alias="ageGroup")],
+    request: Request,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     pool: Annotated[ConnectionPool, Depends(get_pool)],
     storage: Annotated[ObjectStorage | None, Depends(get_storage)],
@@ -574,6 +658,21 @@ async def onboard_coach(
     logo_key = await _upload_logo(team_logo, current_user.clerk_user_id, storage)
     try:
         with transaction(pool) as connection:
+            account_row = connection.execute(
+                """
+                SELECT id
+                FROM users
+                WHERE clerk_id = %s AND role = 'COACH'
+                FOR UPDATE
+                """,
+                (current_user.clerk_user_id,),
+            ).fetchone()
+            if not account_row:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only synchronized coach accounts can complete onboarding",
+                )
+
             existing = connection.execute(
                 "SELECT id FROM coaches WHERE clerk_user_id = %s",
                 (current_user.clerk_user_id,),
@@ -593,6 +692,8 @@ async def onboard_coach(
                 (current_user.clerk_user_id,
                  payload.full_name, payload.date_of_birth),
             ).fetchone()
+            _ensure_coach_profile(
+                connection, account_row["id"], payload.city_location)
             squad_row = connection.execute(
                 """
                 INSERT INTO squads (
@@ -604,7 +705,7 @@ async def onboard_coach(
                           team_logo_key, age_group, created_at
                 """,
                 (
-                    coach_row["id"],
+                    account_row["id"],
                     payload.team_name,
                     payload.city_location,
                     payload.home_ground_pitch,
@@ -612,6 +713,20 @@ async def onboard_coach(
                     payload.age_group.value,
                 ),
             ).fetchone()
+            account_row = connection.execute(
+                """
+                UPDATE users
+                SET onboarded = TRUE, display_name = %s, updated_at = NOW()
+                WHERE clerk_id = %s AND role = 'COACH'
+                RETURNING id
+                """,
+                (payload.full_name, current_user.clerk_user_id),
+            ).fetchone()
+            if not account_row:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only synchronized coach accounts can complete onboarding",
+                )
     except HTTPException:
         await _cleanup_logo(logo_key, storage)
         raise
@@ -624,6 +739,8 @@ async def onboard_coach(
     except (UndefinedTable, PoolTimeout, psycopg.OperationalError, psycopg.DatabaseError) as error:
         await _cleanup_logo(logo_key, storage)
         raise _database_unavailable(error) from error
+
+    await _sync_clerk_onboarding(request, current_user.clerk_user_id)
 
     try:
         squad = await _signed_squad(squad_row, storage)
@@ -657,7 +774,7 @@ async def get_my_coach_profile(
                        team_logo_key, age_group, created_at
                 FROM squads WHERE coach_id = %s ORDER BY created_at, id
                 """,
-                (coach_row["id"],),
+                (_get_authenticated_user_id(connection, current_user.clerk_user_id),),
             ).fetchall()
         squads = [await _signed_squad(row, storage) for row in squad_rows]
         return CoachMeResult(coach=CoachProfile.model_validate(coach_row), squads=squads)
@@ -681,13 +798,16 @@ def create_squad(
 ) -> Squad:
     try:
         with transaction(pool) as connection:
-            coach_row = connection.execute(
-                "SELECT id FROM coaches WHERE clerk_user_id = %s",
+            if not connection.execute(
+                "SELECT 1 FROM coaches WHERE clerk_user_id = %s",
                 (current_user.clerk_user_id,),
-            ).fetchone()
-            if not coach_row:
+            ).fetchone():
                 raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND, detail="Complete coach onboarding first")
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Complete coach onboarding first",
+                )
+            user_id = _get_authenticated_user_id(
+                connection, current_user.clerk_user_id)
             row = connection.execute(
                 """
                 INSERT INTO squads (coach_id, team_name, city_location, home_ground_pitch, age_group)
@@ -696,7 +816,7 @@ def create_squad(
                           team_logo_key, age_group, created_at
                 """,
                 (
-                    coach_row["id"],
+                    user_id,
                     payload.team_name,
                     payload.city_location,
                     payload.home_ground_pitch,
@@ -719,7 +839,12 @@ async def get_my_squads(
     try:
         with transaction(pool) as connection:
             coach_row = connection.execute(
-                "SELECT id FROM coaches WHERE clerk_user_id = %s",
+                """
+                SELECT u.id
+                FROM users u
+                JOIN coaches c ON c.clerk_user_id = u.clerk_id
+                WHERE u.clerk_id = %s AND u.role = 'COACH'
+                """,
                 (current_user.clerk_user_id,),
             ).fetchone()
             if not coach_row:
@@ -731,7 +856,7 @@ async def get_my_squads(
                        team_logo_key, age_group, created_at
                 FROM squads WHERE coach_id = %s ORDER BY created_at, id
                 """,
-                (coach_row["id"],),
+                (_get_authenticated_user_id(connection, current_user.clerk_user_id),),
             ).fetchall()
         return [await _signed_squad(row, storage) for row in rows]
     except HTTPException:

@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     database_url: SecretStr
     clerk_issuer_url: AnyHttpUrl
     frontend_origin: str
+    clerk_secret_key: SecretStr
+    elevn_admin_clerk_ids: str = ""
     coach_port: int = Field(default=8000, ge=1, le=65535)
     aws_endpoint_url_s3: AnyHttpUrl | None = None
     coach_storage_bucket: str | None = None

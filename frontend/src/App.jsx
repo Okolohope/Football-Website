@@ -5,7 +5,7 @@ import CoachDashboard from "./pages/CoachDashboard";
 import CoachRegister from "./pages/CoachRegister";
 import PlayerDashboard from "./pages/PlayerDashboard";
 import { AuthenticateWithRedirectCallback, useAuth } from "@clerk/clerk-react";
-import RequireAuth from "./components/RequireAuth";
+import { CoachRoute, PlayerRoute } from "./components/RequireRole";
 import TermsOfService from "./pages/TermsOfService";
 import PrivacyPolicy from "./pages/PrivacyPolicy";
 import CoachOnboarding from "./pages/CoachOnboarding";
@@ -18,11 +18,15 @@ import ElevenMessages from "./pages/ElevenMessages";
 import ElevenSettings from "./pages/ElevenSettings";
 import ElevenPlayerProfile from "./pages/ElevenPlayerProfile";
 import ElevenPolicies from "./pages/ElevenPolicies";
+import PlayerTournaments from "./pages/PlayerTournaments";
+import PlayerSquad from "./pages/PlayerSquad";
+import PublicTournaments from "./pages/PublicTournaments";
+import AdminDashboard from "./pages/AdminDashboard";
 
 function RootRoute() {
   const { isLoaded, isSignedIn } = useAuth();
   if (!isLoaded) return null;
-  return isSignedIn ? <Navigate to="/feed" replace /> : <Home />;
+  return isSignedIn ? <Navigate to="/account" replace /> : <Home />;
 }
 
 function App(){
@@ -34,20 +38,32 @@ function App(){
       <Route path="/" element={<RootRoute />} />
       <Route path="/account" element={<CoachRegister/>}/>
       <Route path="/login" element={<CoachRegister/>}/>
-      <Route path="/coach/onboarding" element={<RequireAuth><CoachOnboarding/></RequireAuth>}/>
+      <Route path="/coach/onboarding" element={<CoachRoute onboardingOnly><CoachOnboarding/></CoachRoute>}/>
       <Route path="/terms" element={<TermsOfService/>}/>
       <Route path="/privacy" element={<PrivacyPolicy/>}/>
-      <Route path="/coach/create-team" element={<RequireAuth><CreateTeam/></RequireAuth>}/>
-      <Route path="/coach" element={<RequireAuth><CoachDashboard/></RequireAuth>}/>
-      <Route path="/coach/training" element={<RequireAuth><CoachDashboard/></RequireAuth>}/>
-      <Route path="/coach/tournaments/:tournamentId" element={<RequireAuth><CoachDashboard/></RequireAuth>}/>
-      <Route path="/coach/tournaments" element={<RequireAuth><CoachDashboard/></RequireAuth>}/>
-      <Route path="/player" element={<RequireAuth><PlayerDashboard/></RequireAuth>}/>
-      <Route element={<RequireAuth><ElevenAppShell /></RequireAuth>}>
+      <Route path="/admin" element={<AdminDashboard/>} />
+      <Route path="/tournaments/browse" element={<PublicTournaments/>}/>
+      <Route path="/coach/create-team" element={<CoachRoute><CreateTeam/></CoachRoute>}/>
+      <Route path="/coach/squad" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/attendance" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/matches" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/lineup" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/settings" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/messages" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/messages/:conversationId" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/training" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/tournaments/:tournamentId" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/coach/tournaments" element={<CoachRoute><CoachDashboard/></CoachRoute>}/>
+      <Route path="/player" element={<PlayerRoute onboardingOnly><PlayerDashboard/></PlayerRoute>}/>
+      <Route element={<PlayerRoute><ElevenAppShell /></PlayerRoute>}>
         <Route path="/feed" element={<ElevenFeed />} />
+        <Route path="/squad" element={<PlayerSquad />} />
         <Route path="/stats" element={<ElevenStats />} />
         <Route path="/training" element={<ElevenTraining />} />
+        <Route path="/tournaments" element={<PlayerTournaments />} />
         <Route path="/messages" element={<ElevenMessages />} />
+        <Route path="/messages/:conversationId" element={<ElevenMessages />} />
         <Route path="/settings" element={<ElevenSettings />} />
         <Route path="/player/:uuid" element={<ElevenPlayerProfile />} />
         <Route path="/clip/:id" element={<Navigate to="/feed" replace />} />

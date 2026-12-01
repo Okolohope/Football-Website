@@ -89,7 +89,7 @@ class SquadCreateInput(BaseModel):
 class CoachProfile(BaseModel):
     id: UUID
     full_name: str = Field(serialization_alias="fullName")
-    date_of_birth: date = Field(serialization_alias="dateOfBirth")
+    date_of_birth: date | None = Field(serialization_alias="dateOfBirth")
     created_at: datetime = Field(serialization_alias="createdAt")
 
 

@@ -6,19 +6,24 @@ import CoachTraining from "./CoachTraining";
 import CoachTournamentDashboard from "./CoachTournamentDashboard";
 import CoachTournaments from "./CoachTournaments";
 import "./CoachDashboard.css";
+import CoachMySquad from "./CoachMySquad";
+import CoachAttendance from "./CoachAttendance";
+import CoachMatches from "./CoachMatches";
+import CoachLineupBuilder from "./CoachLineupBuilder";
+import CoachTeamSettings from "./CoachTeamSettings";
+import ElevenMessages from "./ElevenMessages";
+import { ElevnAdSlot } from "../components/ElevnAdSlot";
 
 const navigationItems = [
   { label: "Dashboard", icon: "dashboard", path: "/coach" },
-  { label: "My Squad", icon: "squad" },
+  { label: "My Squad", icon: "squad", path: "/coach/squad" },
   { label: "Training", icon: "training", path: "/coach/training" },
-  { label: "Matches", icon: "matches" },
-  { label: "Attendance", icon: "attendance" },
-  { label: "Lineup Builder", icon: "lineup" },
+  { label: "Attendance", icon: "attendance", path: "/coach/attendance" },
+  { label: "Matches", icon: "matches", path: "/coach/matches" },
+  { label: "Lineup Builder", icon: "lineup", path: "/coach/lineup" },
   { label: "Tournaments", icon: "tournaments", path: "/coach/tournaments" },
-  { label: "Statistics", icon: "statistics" },
-  { label: "Calendar", icon: "calendar" },
-  { label: "Team Settings", icon: "settings" },
-  { label: "Coach Profile", icon: "profile" },
+  { label: "Messages", icon: "messages", path: "/coach/messages" },
+  { label: "Team Settings", icon: "settings", path: "/coach/settings" },
 ];
 
 const dashboardData = {
@@ -201,11 +206,8 @@ function EmptyState({ icon, title, children, action }) {
 
 function BrandMark() {
   return (
-    <span className="coach-dashboard__brand" aria-label="ELEVN">
-      <span className="coach-dashboard__brand-mark" aria-hidden="true">
-        E
-      </span>
-      <span className="coach-dashboard__brand-name">ELEVN</span>
+    <span className="coach-dashboard__brand">
+      <img src="/eleven-wordmark.png" alt="ELEVEN" />
     </span>
   );
 }
@@ -217,6 +219,15 @@ function CoachDashboard() {
   const { tournamentId } = useParams();
   const isTrainingPage = location.pathname === "/coach/training";
   const isTournamentsPage = location.pathname === "/coach/tournaments";
+  const coachPage = {
+    "/coach/squad": <CoachMySquad />,
+    "/coach/attendance": <CoachAttendance />,
+    "/coach/matches": <CoachMatches />,
+    "/coach/lineup": <CoachLineupBuilder />,
+    "/coach/settings": <CoachTeamSettings />,
+  }[location.pathname] || (
+    location.pathname.startsWith("/coach/messages") ? <ElevenMessages /> : null
+  );
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [coachResult, setCoachResult] = useState(null);
   const [isLoadingCoach, setIsLoadingCoach] = useState(true);
@@ -371,6 +382,7 @@ function CoachDashboard() {
       </aside>
 
       <main className="coach-dashboard__main">
+        <ElevnAdSlot placement="SPLASH_POPUP" />
         <header className="coach-dashboard__mobile-header">
           <button
             type="button"
@@ -388,6 +400,7 @@ function CoachDashboard() {
         </header>
 
         <div className="coach-dashboard__content">
+          <ElevnAdSlot placement="COACH_BANNER" />
           {isTrainingPage ? (
             <CoachTraining
               squads={coachResult?.squads ?? []}
@@ -399,6 +412,8 @@ function CoachDashboard() {
                 setProfileRequest((current) => current + 1);
               }}
             />
+          ) : coachPage ? (
+            coachPage
           ) : tournamentId ? (
             <CoachTournamentDashboard
               key={tournamentId}

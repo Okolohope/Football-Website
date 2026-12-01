@@ -1,14 +1,30 @@
 from __future__ import annotations
 
+import os
+
+os.environ.update(
+    {
+        "DATABASE_URL": "postgresql://test:test@127.0.0.1/test",
+        "CLERK_ISSUER_URL": "https://clerk.example.test",
+        "CLERK_SECRET_KEY": "sk_test_unit_test_secret",
+        "FRONTEND_ORIGIN": "http://127.0.0.1:5173",
+        "AWS_ENDPOINT_URL_S3": "https://storage.example.test",
+        "COACH_STORAGE_BUCKET": "test-bucket",
+        "AWS_REGION": "us-east-1",
+        "AWS_ACCESS_KEY_ID": "test-access-key",
+        "AWS_SECRET_ACCESS_KEY": "test-secret-key",
+    }
+)
+
 from coach.storage import MAX_BANNER_BYTES, MAX_LOGO_BYTES, ObjectStorage
-from coach.schemas import CoachOnboardingInput, SquadCreateInput
+from coach.schemas import CoachOnboardingInput, CoachProfile, SquadCreateInput
 from coach.main import create_app
 from coach.config import Settings
 from coach.routes import _upload_logo
 import asyncio
 from contextlib import contextmanager
 from io import BytesIO
-import os
+from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import UUID, uuid4
@@ -23,21 +39,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.datastructures import Headers
 from coach.auth import AuthenticatedUser, get_current_user
-from coach.routes import get_pool, get_storage
-
-os.environ.update(
-    {
-        "DATABASE_URL": "postgresql://test:test@127.0.0.1/test",
-        "CLERK_ISSUER_URL": "https://clerk.example.test",
-        "FRONTEND_ORIGIN": "http://127.0.0.1:5173",
-        "AWS_ENDPOINT_URL_S3": "https://storage.example.test",
-        "COACH_STORAGE_BUCKET": "test-bucket",
-        "AWS_REGION": "us-east-1",
-        "AWS_ACCESS_KEY_ID": "test-access-key",
-        "AWS_SECRET_ACCESS_KEY": "test-secret-key",
-    }
-)
-
+from coach.routes import _sync_clerk_onboarding, get_pool, get_storage
 
 @pytest.fixture
 def settings() -> Settings:
@@ -46,6 +48,7 @@ def settings() -> Settings:
         database_url="postgresql://test:test@127.0.0.1/test",
         clerk_issuer_url="https://clerk.example.test",
         frontend_origin="http://127.0.0.1:5173",
+        clerk_secret_key="sk_test_unit_test_secret",
         aws_endpoint_url_s3="https://storage.example.test",
         coach_storage_bucket="coach-logos",
         coach_tournament_storage_bucket="tournament-banners",
@@ -62,6 +65,48 @@ def client(settings: Settings):
         yield test_client
 
 
+def test_coach_onboarding_metadata_uses_server_clerk_secret(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[dict] = []
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeClient:
+        def __init__(self, *, timeout: float) -> None:
+            assert timeout == 10
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def patch(self, url: str, *, headers: dict, json: dict):
+            requests.append({"url": url, "headers": headers, "json": json})
+            return FakeResponse()
+
+    monkeypatch.setattr("coach.routes.httpx.AsyncClient", FakeClient)
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(settings=settings),
+        ),
+    )
+
+    asyncio.run(_sync_clerk_onboarding(request, "user_coach"))
+
+    assert requests == [{
+        "url": "https://api.clerk.com/v1/users/user_coach/metadata",
+        "headers": {"Authorization": "Bearer sk_test_unit_test_secret"},
+        "json": {
+            "public_metadata": {"role": "COACH", "onboarded": True},
+        },
+    }]
+
+
 def test_health_check_does_not_claim_database_readiness(client: TestClient) -> None:
     response = client.get("/healthz")
 
@@ -74,6 +119,19 @@ def test_coach_profile_requires_a_bearer_token(client: TestClient) -> None:
 
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_legacy_coach_profile_can_have_no_date_of_birth() -> None:
+    profile = CoachProfile.model_validate(
+        {
+            "id": uuid4(),
+            "full_name": "Legacy Coach",
+            "date_of_birth": None,
+            "created_at": datetime.now(UTC),
+        }
+    )
+
+    assert profile.date_of_birth is None
 
 
 @pytest.mark.parametrize(
@@ -923,6 +981,7 @@ def test_settings_read_exact_storage_environment_names(
         database_url="******127.0.0.1/test",
         clerk_issuer_url="https://clerk.example.test",
         frontend_origin="http://127.0.0.1:5173",
+        clerk_secret_key="sk_test_unit_test_secret",
     )
 
     assert str(settings.aws_endpoint_url_s3) == "https://storage.example.test/"
@@ -971,6 +1030,7 @@ def test_storage_uploads_to_private_bucket_and_signs_the_stored_key(
         database_url="******127.0.0.1/test",
         clerk_issuer_url="https://clerk.example.test",
         frontend_origin="http://127.0.0.1:5173",
+        clerk_secret_key="sk_test_unit_test_secret",
         aws_endpoint_url_s3="https://storage.example.test",
         aws_access_key_id="test-access-key",
         aws_secret_access_key="test-secret-key",
@@ -1019,6 +1079,7 @@ def test_storage_rejects_oversized_logo_before_upload(
         database_url="******127.0.0.1/test",
         clerk_issuer_url="https://clerk.example.test",
         frontend_origin="http://127.0.0.1:5173",
+        clerk_secret_key="sk_test_unit_test_secret",
         aws_endpoint_url_s3="https://storage.example.test",
         aws_access_key_id="test-access-key",
         aws_secret_access_key="test-secret-key",
@@ -1049,6 +1110,7 @@ def test_storage_accepts_logo_at_2mb_limit(
         database_url="******127.0.0.1/test",
         clerk_issuer_url="https://clerk.example.test",
         frontend_origin="http://127.0.0.1:5173",
+        clerk_secret_key="sk_test_unit_test_secret",
         aws_endpoint_url_s3="https://storage.example.test",
         aws_access_key_id="test-access-key",
         aws_secret_access_key="test-secret-key",

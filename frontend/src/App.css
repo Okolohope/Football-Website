@@ -318,6 +318,12 @@
   text-decoration: none;
 }
 
+.eleven-brand img {
+  display: block;
+  width: 160px;
+  height: auto;
+}
+
 .eleven-brand span,
 .eleven-placeholder-card > span {
   display: grid;
@@ -390,7 +396,8 @@
 }
 
 .eleven-bottom-nav a {
-  min-width: 58px;
+  min-width: 0;
+  flex: 1;
   min-height: 52px;
   display: flex;
   position: relative;

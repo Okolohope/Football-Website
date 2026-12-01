@@ -11,6 +11,7 @@ export const initialProfile = {
   city: "",
   gender: "Male",
   primaryPosition: "Midfielder",
+  positionDetail: "",
   preferredFoot: "Right",
   playingLevel: "Academy",
   yearsPlaying: "3",

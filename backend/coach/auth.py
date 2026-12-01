@@ -1,9 +1,10 @@
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Optional
 from urllib.error import URLError
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWKClientError
 
@@ -77,3 +78,16 @@ def get_current_user(
         )
 
     return AuthenticatedUser(clerk_user_id=subject)
+
+
+async def get_optional_user(request: Request) -> Optional[AuthenticatedUser]:
+    """Optional authentication: returns the user if signed in, or None if guest/unauthenticated."""
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return None
+    try:
+        token = auth_header.split(" ")[1]
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        return get_current_user(credentials)
+    except HTTPException:
+        return None

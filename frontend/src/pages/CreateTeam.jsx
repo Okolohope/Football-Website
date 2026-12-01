@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useAuth } from "@clerk/clerk-react";
+import { GO_API_BASE } from "../services/apiBase";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8080";
+const API_URL = GO_API_BASE;
 
 function CreateTeam() {
   const { getToken } = useAuth();

@@ -12,6 +12,7 @@ import {
   saveTournamentWithBanner,
 } from "../services/tournamentSave";
 import "./CoachTournaments.css";
+import CoachTournamentWorkspace from "./CoachTournamentWorkspace";
 
 const tournamentStatuses = [
   "All Tournaments",
@@ -374,6 +375,7 @@ function CoachTournaments({ coach, getToken }) {
 
   return (
     <section className="coach-tournaments" aria-labelledby="coach-tournaments-title">
+      <CoachTournamentWorkspace />
       <header className="coach-tournaments__header">
         <div>
           <p className="coach-tournaments__breadcrumb">COACH WORKSPACE / TOURNAMENTS</p>

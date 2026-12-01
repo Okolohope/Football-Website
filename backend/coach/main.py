@@ -7,6 +7,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import Settings, get_settings
 from .database import create_pool
 from .routes import router
+from .platform_routes import router as platform_router
+from .slice_two_three_routes import router as slice_two_three_router
+from .admin_routes import router as admin_routes
 from .storage import ObjectStorage
 
 
@@ -42,10 +45,13 @@ def create_app(
         allow_origins=[
             str((settings_override or get_settings()).frontend_origin)],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
     app.include_router(router)
+    app.include_router(platform_router)
+    app.include_router(slice_two_three_router)
+    app.include_router(admin_routes)
 
     @app.get("/healthz", tags=["health"])
     def health_check() -> dict[str, str]:

@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS player_profiles (
   city TEXT NOT NULL CHECK (char_length(city) BETWEEN 1 AND 80),
   gender TEXT NOT NULL,
   primary_position TEXT NOT NULL,
+  position_detail TEXT NOT NULL DEFAULT '',
   preferred_foot TEXT NOT NULL,
   playing_level TEXT NOT NULL,
   years_playing TEXT NOT NULL,
@@ -32,6 +33,7 @@ ALTER TABLE player_profiles ADD COLUMN IF NOT EXISTS phone_number TEXT;
 ALTER TABLE player_profiles ADD COLUMN IF NOT EXISTS guardian_name TEXT;
 ALTER TABLE player_profiles ADD COLUMN IF NOT EXISTS guardian_phone TEXT;
 ALTER TABLE player_profiles ADD COLUMN IF NOT EXISTS guardian_consent BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE player_profiles ADD COLUMN IF NOT EXISTS position_detail TEXT NOT NULL DEFAULT '';
 
 -- Social posts and media
 CREATE TABLE IF NOT EXISTS posts (
@@ -134,7 +136,12 @@ CREATE TABLE IF NOT EXISTS guardian_consents (
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   clerk_id TEXT NOT NULL UNIQUE,
-  player_uuid TEXT NOT NULL UNIQUE CHECK (player_uuid ~ '^ELE[0-9]{4,5}$'),
+  email TEXT,
+  role TEXT,
+  onboarded BOOLEAN NOT NULL DEFAULT FALSE,
+  player_uuid TEXT UNIQUE,
+  is_roster_placeholder BOOLEAN NOT NULL DEFAULT FALSE,
+  pre_registered_name BOOLEAN NOT NULL DEFAULT FALSE,
   username TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
   avatar_url TEXT,
@@ -145,7 +152,18 @@ CREATE TABLE IF NOT EXISTS users (
   followers_count BIGINT NOT NULL DEFAULT 0,
   following_count BIGINT NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT users_player_uuid_format_check
+    CHECK (
+      player_uuid IS NULL
+      OR player_uuid ~ '^ELE[0-9]{4,5}$'
+      OR player_uuid ~ '^ELE[A-F0-9]{32}$'
+    ),
+  CONSTRAINT users_roster_placeholder_check
+    CHECK (
+      NOT is_roster_placeholder
+      OR (role = 'PLAYER' AND player_uuid IS NOT NULL AND onboarded = FALSE)
+    )
 );
 
 CREATE TABLE IF NOT EXISTS user_follows (
@@ -196,6 +214,35 @@ CREATE UNIQUE INDEX IF NOT EXISTS squad_membership_one_active_university
   ON squad_memberships(user_id) WHERE membership_type = 'UNIVERSITY' AND status = 'ACTIVE';
 CREATE INDEX IF NOT EXISTS squad_memberships_user_status_idx
   ON squad_memberships(user_id, status, joined_at DESC);
+
+CREATE TABLE IF NOT EXISTS squad_roster_claims (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  squad_id UUID NOT NULL REFERENCES squads(id) ON DELETE CASCADE,
+  created_by UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  claim_code_hash TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL CHECK (char_length(display_name) BETWEEN 2 AND 80),
+  primary_position TEXT NOT NULL
+    CHECK (primary_position IN ('Forward', 'Midfielder', 'Defender', 'Goalkeeper')),
+  position_detail TEXT NOT NULL
+    CHECK (position_detail IN (
+      'GK', 'LB', 'CB', 'RB', 'LWB', 'RWB', 'CDM', 'CM', 'CAM',
+      'LM', 'RM', 'LW', 'RW', 'SS', 'CF', 'ST'
+    )),
+  membership_type TEXT NOT NULL DEFAULT 'PRIMARY'
+    CHECK (membership_type IN ('PRIMARY', 'LOAN', 'UNIVERSITY')),
+  status TEXT NOT NULL DEFAULT 'PENDING'
+    CHECK (status IN ('PENDING', 'CLAIMED', 'REVOKED')),
+  claimed_by_user_id UUID UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '30 days',
+  claimed_at TIMESTAMPTZ,
+  CHECK (
+    (status = 'CLAIMED' AND claimed_by_user_id IS NOT NULL AND claimed_at IS NOT NULL)
+    OR status <> 'CLAIMED'
+  )
+);
+CREATE INDEX IF NOT EXISTS squad_roster_claims_squad_status_idx
+  ON squad_roster_claims(squad_id, status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS squad_transfer_offers (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
