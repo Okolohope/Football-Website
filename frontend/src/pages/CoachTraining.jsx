@@ -1,240 +1,244 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useAuth } from "@clerk/clerk-react";
+import { coachApi } from "../services/elevnApi";
 import "./CoachTraining.css";
 
-const sessionStatuses = ["Upcoming", "Completed", "Cancelled"];
-const attendanceStatuses = [
-  { value: "present", label: "Present" },
-  { value: "absent", label: "Absent" },
-  { value: "late", label: "Late" },
-  { value: "excused", label: "Excused" },
-];
-const previewRosterTemplate = [
-  { name: "Alex Morgan", initials: "AM", jerseyNumber: 7 },
-  { name: "Jamie Taylor", initials: "JT", jerseyNumber: 10 },
-  { name: "Sam Williams", initials: "SW", jerseyNumber: 14 },
-  { name: "Casey Brown", initials: "CB", jerseyNumber: 21 },
-];
-
-const demoPreviewSquad = {
-  id: "demo-preview-squad",
-  teamName: "Demo Training Squad",
-  ageGroup: "DEMO",
-};
-
 const suggestedActivities = [
-  {
-    id: "dynamic-warm-up",
-    name: "Dynamic warm-up",
-    detail: "Mobility, movement and ball activation",
-    durationMinutes: 10,
-  },
-  {
-    id: "rondo",
-    name: "Rondo",
-    detail: "Quick decisions and close control",
-    durationMinutes: 15,
-  },
-  {
-    id: "passing-patterns",
-    name: "Passing patterns",
-    detail: "Build rhythm and movement off the ball",
-    durationMinutes: 20,
-  },
-  {
-    id: "small-sided-game",
-    name: "Small-sided game",
-    detail: "Apply the session focus under pressure",
-    durationMinutes: 25,
-  },
+  { id: "dynamic-warm-up", name: "Dynamic warm-up", detail: "Mobility, movement and ball activation", durationMinutes: 10 },
+  { id: "rondo", name: "Rondo", detail: "Quick decisions and close control", durationMinutes: 15 },
+  { id: "passing-patterns", name: "Passing patterns", detail: "Build rhythm and movement off the ball", durationMinutes: 20 },
+  { id: "small-sided-game", name: "Small-sided game", detail: "Apply the session focus under pressure", durationMinutes: 25 },
 ];
 
-function formatDuration(minutes) {
-  const hours = Math.floor(minutes / 60);
-  const remainingMinutes = minutes % 60;
-  const parts = [];
-
-  if (hours) parts.push(`${hours} ${hours === 1 ? "hour" : "hours"}`);
-  if (remainingMinutes) {
-    parts.push(`${remainingMinutes} ${remainingMinutes === 1 ? "minute" : "minutes"}`);
-  }
-
-  return parts.join(" ") || "0 minutes";
-}
-
-function formatSessionDate(dateValue) {
-  const [year, month, day] = dateValue.split("-").map(Number);
-  return new Date(year, month - 1, day).toLocaleDateString(undefined, {
+function formatDateTime(isoString) {
+  if (!isoString) return "TBD";
+  return new Date(isoString).toLocaleString(undefined, {
     weekday: "short",
     month: "short",
     day: "numeric",
-    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
   });
 }
 
-function getPreviewRoster(squadId) {
-  return previewRosterTemplate.map((player, index) => ({
-    ...player,
-    id: `${squadId}-preview-${index + 1}`,
-  }));
+function getInitials(name) {
+  return (name || "PL")
+    .split(" ")
+    .map((part) => part[0])
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
 }
 
-function attendanceIsSaved(record) {
-  if (!record?.savedAt) return false;
-  const draftEntries = Object.entries(record.draft ?? {});
-  const savedEntries = Object.entries(record.saved ?? {});
-  return draftEntries.length === savedEntries.length
-    && draftEntries.every(([playerId, status]) => record.saved[playerId] === status);
-}
+export default function CoachTraining({ squads: propSquads = [], isLoadingSquads, squadsError, onRetrySquads }) {
+  const { getToken } = useAuth();
 
-function getAttendanceRecordStatus(record) {
-  if (attendanceIsSaved(record)) return "Preview saved";
-  if (record?.savedAt) return "Unsaved corrections";
-  if (Object.keys(record?.draft ?? {}).length > 0) return "In progress · preview";
-  return "Not recorded";
-}
-
-function makePreviewId() {
-  return globalThis.crypto?.randomUUID?.()
-    ?? `preview-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-function CoachTraining({ squads, isLoadingSquads, squadsError, onRetrySquads }) {
-  const [activeStatus, setActiveStatus] = useState("Upcoming");
-  const [isComposerOpen, setIsComposerOpen] = useState(false);
-  const [isAttendanceOpen, setIsAttendanceOpen] = useState(false);
-  const [selectedAttendanceSessionId, setSelectedAttendanceSessionId] = useState("");
-  const [previewSessions, setPreviewSessions] = useState([]);
-  const [attendanceBySessionId, setAttendanceBySessionId] = useState({});
-  const [plannerError, setPlannerError] = useState("");
-  const composerRef = useRef(null);
-  const [selectedActivities, setSelectedActivities] = useState([]);
-  const [activityDurations, setActivityDurations] = useState({});
-  const [editingActivityId, setEditingActivityId] = useState("");
-  const [durationDraft, setDurationDraft] = useState("");
+  const [squads, setSquads] = useState(propSquads);
   const [selectedSquadId, setSelectedSquadId] = useState("");
-  const selectedSquad = squads.find((squad) => squad.id === selectedSquadId)
-    ?? squads[0]
-    ?? (isLoadingSquads ? null : demoPreviewSquad);
-  const selectedActivityDetails = suggestedActivities.filter((activity) =>
-    selectedActivities.includes(activity.id)
-  ).map((activity) => ({
-    ...activity,
-    durationMinutes: activityDurations[activity.id] ?? activity.durationMinutes,
-  }));
-  const totalActivityMinutes = selectedActivityDetails.reduce(
-    (total, activity) => total + activity.durationMinutes,
-    0,
-  );
-  const visibleSessions = previewSessions.filter((session) => session.status === activeStatus);
-  const selectedAttendanceSession = previewSessions.find(
-    (session) => session.id === selectedAttendanceSessionId,
-  );
+  const [sessions, setSessions] = useState([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
 
-  const durationIsValid = /^\d+$/.test(durationDraft)
-    && Number.isSafeInteger(Number(durationDraft))
-    && Number(durationDraft) > 0;
+  // Composer state
+  const [isComposerOpen, setIsComposerOpen] = useState(false);
+  const [title, setTitle] = useState("");
+  const [location, setLocation] = useState("");
+  const [date, setDate] = useState("");
+  const [startTime, setStartTime] = useState("16:00");
+  const [endTime, setEndTime] = useState("17:30");
+  const [notes, setNotes] = useState("");
+  const [drills, setDrills] = useState([]);
+  const [customDrillName, setCustomDrillName] = useState("");
+  const [customDrillMinutes, setCustomDrillMinutes] = useState("15");
+  const [savingSession, setSavingSession] = useState(false);
 
-  const toggleActivity = (activityId) => {
-    if (selectedActivities.includes(activityId) && editingActivityId === activityId) {
-      setEditingActivityId("");
-      setDurationDraft("");
+  // Attendance state
+  const [activeSession, setActiveSession] = useState(null);
+  const [attendance, setAttendance] = useState(null);
+  const [loadingAttendance, setLoadingAttendance] = useState(false);
+  const [search, setSearch] = useState("");
+
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  // Load real squads from API (falls back to propSquads if needed)
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await coachApi.get("/api/coach/squads", getToken);
+        const list = res?.items || [];
+        if (!active) return;
+        const resolved = list.length > 0 ? list : propSquads;
+        setSquads(resolved);
+        if (resolved[0]) setSelectedSquadId((current) => current || resolved[0].id);
+      } catch (err) {
+        if (active && propSquads.length > 0) {
+          setSquads(propSquads);
+          setSelectedSquadId((current) => current || propSquads[0].id);
+        } else if (active) {
+          setError(err.message || "Could not load squads.");
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [getToken, propSquads]);
+
+  const loadSessions = useCallback(async (squadId) => {
+    if (!squadId) return;
+    setLoadingSessions(true);
+    setError("");
+    try {
+      const res = await coachApi.get(`/api/coach/trainings?squadId=${squadId}`, getToken);
+      setSessions(res?.items || []);
+    } catch (err) {
+      setError(err.message || "Could not load training sessions.");
+    } finally {
+      setLoadingSessions(false);
     }
+  }, [getToken]);
 
-    setSelectedActivities((current) => (
-      current.includes(activityId)
-        ? current.filter((id) => id !== activityId)
-        : [...current, activityId]
-    ));
-  };
+  useEffect(() => {
+    if (!selectedSquadId) return undefined;
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) loadSessions(selectedSquadId);
+    });
+    return () => { active = false; };
+  }, [selectedSquadId, loadSessions]);
 
-  const startEditingDuration = (activity) => {
-    setEditingActivityId(activity.id);
-    setDurationDraft(String(activity.durationMinutes));
-  };
+  const loadAttendance = useCallback(async (session) => {
+    setActiveSession(session);
+    setLoadingAttendance(true);
+    setError("");
+    try {
+      const data = await coachApi.get(`/api/coach/trainings/${session.id}/attendance`, getToken);
+      setAttendance(data);
+    } catch (err) {
+      setError(err.message || "Could not load attendance.");
+    } finally {
+      setLoadingAttendance(false);
+    }
+  }, [getToken]);
 
-  const cancelDurationEdit = () => {
-    setEditingActivityId("");
-    setDurationDraft("");
-  };
-
-  const saveActivityDuration = (event, activityId) => {
-    event.preventDefault();
-    if (!durationIsValid) return;
-
-    setActivityDurations((current) => ({
+  const addCustomDrill = () => {
+    const name = customDrillName.trim();
+    const durationMinutes = Math.max(1, parseInt(customDrillMinutes, 10) || 10);
+    if (!name) return;
+    setDrills((current) => [
       ...current,
-      [activityId]: Number(durationDraft),
-    }));
-    cancelDurationEdit();
+      { id: `${Date.now()}-${Math.random()}`, name, durationMinutes },
+    ]);
+    setCustomDrillName("");
+    setCustomDrillMinutes("15");
   };
 
-  const addPreviewSession = () => {
-    const formData = new FormData(composerRef.current);
-    const title = String(formData.get("title") ?? "").trim();
-    const date = String(formData.get("date") ?? "");
-    const squadId = String(formData.get("squad") ?? "");
-    const squad = squads.find((item) => item.id === squadId)
-      ?? (squadId === demoPreviewSquad.id ? demoPreviewSquad : null);
+  const addPresetDrill = (preset) => {
+    setDrills((current) => [
+      ...current,
+      {
+        id: `${preset.id}-${Date.now()}`,
+        name: preset.name,
+        durationMinutes: preset.durationMinutes,
+      },
+    ]);
+  };
 
-    if (!title || !date || !squad) {
-      setPlannerError("Add a session title and date, and choose a squad before previewing.");
+  const updateDrillMinutes = (id, minutes) => {
+    setDrills((current) => current.map((drill) => (
+      drill.id === id
+        ? { ...drill, durationMinutes: Math.max(1, parseInt(minutes, 10) || 1) }
+        : drill
+    )));
+  };
+
+  const removeDrill = (id) => {
+    setDrills((current) => current.filter((drill) => drill.id !== id));
+  };
+
+  const totalDrillMinutes = drills.reduce((total, drill) => total + drill.durationMinutes, 0);
+
+  async function handleCreateSession(e) {
+    e.preventDefault();
+    setError("");
+    setNotice("");
+
+    if (!title.trim() || !date || !selectedSquadId) {
+      setError("Enter a session title, date, and squad.");
       return;
     }
 
-    const session = {
-      id: makePreviewId(),
-      title,
-      date,
-      startTime: String(formData.get("startTime") ?? ""),
-      endTime: String(formData.get("endTime") ?? ""),
-      squadId: squad.id,
-      squadName: squad.teamName,
-      squadAgeGroup: squad.ageGroup,
-      status: "Upcoming",
-      activities: selectedActivityDetails.map((activity) => ({ ...activity })),
-    };
+    const drillsList = drills.map((drill) => `${drill.name} (${drill.durationMinutes}m)`);
+    const timeRange = endTime ? `${startTime}–${endTime}` : startTime;
 
-    setPreviewSessions((current) => [session, ...current]);
-    setAttendanceBySessionId((current) => ({
-      ...current,
-      [session.id]: { draft: {}, saved: null, savedAt: null },
-    }));
-    setActiveStatus("Upcoming");
-    setPlannerError("");
-    setIsComposerOpen(false);
-  };
+    const drillsDescription = [
+      timeRange ? `Time: ${timeRange}` : "",
+      drillsList.length ? `Drills (${totalDrillMinutes}m total): ${drillsList.join(", ")}` : "",
+      notes.trim(),
+    ]
+      .filter(Boolean)
+      .join(" | ");
 
-  const updateAttendance = (sessionId, playerId, nextStatus) => {
-    setAttendanceBySessionId((current) => {
-      const record = current[sessionId] ?? { draft: {}, saved: null, savedAt: null };
-      const draft = { ...record.draft };
-      if (nextStatus) draft[playerId] = nextStatus;
-      else delete draft[playerId];
-      return { ...current, [sessionId]: { ...record, draft } };
-    });
-  };
+    const scheduledAt = new Date(`${date}T${startTime || "16:00"}:00`).toISOString();
 
-  const markSessionPresent = (sessionId, players) => {
-    const draft = Object.fromEntries(players.map((player) => [player.id, "present"]));
-    setAttendanceBySessionId((current) => {
-      const record = current[sessionId] ?? { draft: {}, saved: null, savedAt: null };
-      return { ...current, [sessionId]: { ...record, draft } };
-    });
-  };
-
-  const saveAttendancePreview = (sessionId, draft) => {
-    setAttendanceBySessionId((current) => {
-      const record = current[sessionId] ?? { draft: {}, saved: null, savedAt: null };
-      return {
-        ...current,
-        [sessionId]: {
-          ...record,
-          saved: { ...draft },
-          savedAt: new Date().toISOString(),
+    setSavingSession(true);
+    try {
+      await coachApi.post(
+        "/api/coach/trainings",
+        {
+          squadId: selectedSquadId,
+          title: title.trim(),
+          location: location.trim(),
+          scheduledAt,
+          drillsDescription,
         },
-      };
-    });
-  };
+        getToken
+      );
+      setTitle("");
+      setLocation("");
+      setDate("");
+      setNotes("");
+      setDrills([]);
+      setCustomDrillName("");
+      setCustomDrillMinutes("15");
+      setIsComposerOpen(false);
+      setNotice("Training session published! Players in this squad can now RSVP.");
+      await loadSessions(selectedSquadId);
+    } catch (err) {
+      setError(err.message || "Failed to save training session.");
+    } finally {
+      setSavingSession(false);
+    }
+  }
+
+  async function handleVerifyPlayer(userId, coachStatus) {
+    if (!activeSession) return;
+    setError("");
+    try {
+      await coachApi.patch(
+        `/api/coach/trainings/${activeSession.id}/attendance/${userId}`,
+        { coachStatus },
+        getToken
+      );
+      const updated = await coachApi.get(
+        `/api/coach/trainings/${activeSession.id}/attendance`,
+        getToken
+      );
+      setAttendance(updated);
+    } catch (err) {
+      setError(err.message || "Could not update attendance.");
+    }
+  }
+
+  const roster = attendance?.roster || [];
+  const filteredRoster = roster.filter((p) => {
+    const q = search.trim().toLowerCase();
+    return (
+      !q ||
+      (p.displayName || "").toLowerCase().includes(q) ||
+      (p.username || "").toLowerCase().includes(q) ||
+      (p.playerUuid || "").toLowerCase().includes(q)
+    );
+  });
 
   return (
     <section className="coach-training" aria-labelledby="coach-training-title">
@@ -243,670 +247,411 @@ function CoachTraining({ squads, isLoadingSquads, squadsError, onRetrySquads }) 
           <p className="coach-training__eyebrow">COACH WORKSPACE / TRAINING</p>
           <h1 id="coach-training-title">Training</h1>
           <p className="coach-training__intro">
-            Plan focused sessions for each squad and keep your training organised.
+            Schedule real training sessions for your squad and verify player attendance.
           </p>
         </div>
         <button
           type="button"
           className="coach-training__new-session"
-          onClick={() => setIsComposerOpen((isOpen) => !isOpen)}
+          onClick={() => {
+            setActiveSession(null);
+            setIsComposerOpen((open) => !open);
+          }}
         >
           <span aria-hidden="true">+</span>
-          {isComposerOpen ? "Close session form" : "Plan a session"}
+          {isComposerOpen ? "Close form" : "Schedule session"}
         </button>
       </div>
 
-      <div className="coach-training__preview-note" role="status">
-        <span className="coach-training__preview-mark" aria-hidden="true">i</span>
-        <p>
-          <strong>Design preview.</strong> Session details and activity selections are not saved or
-          published yet.
-        </p>
-      </div>
+      {notice && (
+        <div className="coach-training__preview-note" role="status">
+          <span className="coach-training__preview-mark" aria-hidden="true">✓</span>
+          <p><strong>{notice}</strong></p>
+        </div>
+      )}
 
-      <form
-        ref={composerRef}
-        className="coach-training__composer"
-        hidden={!isComposerOpen}
-        onSubmit={(event) => event.preventDefault()}
-      >
+      {(error || squadsError) && (
+        <div className="coach-training__squad-error" role="alert">
+          <span>{error || squadsError}</span>
+          {squadsError && onRetrySquads && (
+            <button type="button" onClick={onRetrySquads}>Try again</button>
+          )}
+        </div>
+      )}
+
+      {/* Create Real Training Session Form */}
+      {isComposerOpen && (
+        <form className="coach-training__composer" onSubmit={handleCreateSession}>
           <div className="coach-training__composer-heading">
             <div>
               <p className="coach-training__eyebrow">SESSION PLANNER</p>
               <h2>New training session</h2>
             </div>
-            <span className="coach-training__draft-badge">Draft preview</span>
+
           </div>
 
           <div className="coach-training__form-grid">
             <label className="coach-training__field coach-training__field--wide">
               Session title
-              <input name="title" type="text" placeholder="e.g. Build-up play and possession" />
+              <input
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. Build-up play and possession"
+              />
             </label>
 
             <label className="coach-training__field">
               Squad
               <select
-                name="squad"
-                value={selectedSquad?.id ?? ""}
-                onChange={(event) => setSelectedSquadId(event.target.value)}
+                value={selectedSquadId}
+                onChange={(e) => setSelectedSquadId(e.target.value)}
                 disabled={isLoadingSquads}
+                required
               >
-                <option value="">
-                  {isLoadingSquads
-                    ? "Loading squads..."
-                    : squadsError
-                      ? "Squad data unavailable"
-                      : squads.length === 0
-                        ? "No squads available"
-                        : "Select a squad"}
-                </option>
-                {squads.map((squad) => (
-                  <option value={squad.id} key={squad.id}>
-                    {squad.ageGroup === "OPEN_SENIOR"
-                      ? "Open / Senior"
-                      : squad.ageGroup === "OTHER"
-                        ? "Other"
-                        : squad.ageGroup}
-                    {" · "}
-                    {squad.teamName}
-                  </option>
-                ))}
-                {!isLoadingSquads && squads.length === 0 && (
-                  <option value={demoPreviewSquad.id}>
-                    Demo preview squad · no real squad loaded
-                  </option>
+                {squads.length === 0 ? (
+                  <option value="">No squads found</option>
+                ) : (
+                  squads.map((sq) => (
+                    <option key={sq.id} value={sq.id}>
+                      {sq.name || sq.teamName} ({sq.ageCategory || sq.ageGroup || "Open"})
+                    </option>
+                  ))
                 )}
               </select>
-              {isLoadingSquads && (
-                <span className="coach-training__field-hint" role="status">
-                  Loading your coach squads...
-                </span>
-              )}
-              {selectedSquad && !isLoadingSquads && (
-                <span className="coach-training__selected-squad">
-                  Selected squad: {selectedSquad.ageGroup === "OPEN_SENIOR"
-                    ? "Open / Senior"
-                    : selectedSquad.ageGroup === "OTHER"
-                      ? "Other"
-                      : selectedSquad.ageGroup}
-                  {" · "}
-                  {selectedSquad.teamName}
-                </span>
-              )}
-              {!isLoadingSquads && squadsError && squads.length === 0 && (
-                <span className="coach-training__field-hint">
-                  Squad information could not be loaded. Retry before choosing a squad.
-                </span>
-              )}
-              {!isLoadingSquads && !squadsError && squads.length === 0 && (
-                <span className="coach-training__field-hint">
-                  No real squad is loaded. You can still create a clearly labelled demo preview
-                  session using the demo preview squad.
-                </span>
-              )}
             </label>
 
             <label className="coach-training__field">
-              Location
-              <input name="location" type="text" placeholder="Training ground or pitch" />
+              Location / Pitch
+              <input
+                type="text"
+                value={location}
+                onChange={(e) => setLocation(e.target.value)}
+                placeholder="e.g. Main Pitch, Jos"
+              />
             </label>
 
             <label className="coach-training__field">
               Date
-              <input name="date" type="date" />
+              <input
+                type="date"
+                required
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+              />
             </label>
 
-            <div className="coach-training__field-pair">
-              <label className="coach-training__field">
-                Start time
-                <input name="startTime" type="time" />
-              </label>
-              <label className="coach-training__field">
-                End time
-                <input name="endTime" type="time" />
-              </label>
-            </div>
-
-            <label className="coach-training__field coach-training__field--wide">
-              Training focus
+            <label className="coach-training__field">
+              Start time
               <input
-                name="focus"
-                type="text"
-                placeholder="e.g. First touch and quick decision-making"
+                type="time"
+                required
+                value={startTime}
+                onChange={(e) => setStartTime(e.target.value)}
+              />
+            </label>
+
+            <label className="coach-training__field">
+              End time
+              <input
+                type="time"
+                value={endTime}
+                onChange={(e) => setEndTime(e.target.value)}
               />
             </label>
 
             <label className="coach-training__field coach-training__field--wide">
-              Session description
+              Session notes
               <textarea
-                name="description"
                 rows="3"
-                placeholder="Add notes about the goals and structure for this session."
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Add session focus or instructions for players..."
               />
             </label>
           </div>
 
-          <fieldset className="coach-training__activity-picker">
-            <legend>
-              <span className="coach-training__eyebrow">BUILD THE SESSION</span>
-              <strong>Training activities</strong>
-              <span>Choose one or more activities for this session.</span>
-            </legend>
-            <div className="coach-training__activity-options">
-              {suggestedActivities.map((activity) => {
-                const isSelected = selectedActivities.includes(activity.id);
-                return (
-                  <button
-                    className={`coach-training__activity-option${isSelected ? " is-selected" : ""}`}
-                    type="button"
-                    key={activity.id}
-                    aria-pressed={isSelected}
-                    onClick={() => toggleActivity(activity.id)}
-                  >
-                    <span className="coach-training__activity-check" aria-hidden="true">
-                      {isSelected ? "✓" : "+"}
-                    </span>
-                    <span className="coach-training__activity-copy">
-                      <strong>{activity.name}</strong>
-                      <small>{activity.detail}</small>
-                    </span>
-                    <span className="coach-training__activity-duration">
-                      {activity.durationMinutes} min
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </fieldset>
-
-          <section className="coach-training__selected-activities" aria-labelledby="selected-activities-title">
-            <div className="coach-training__selected-heading">
+          <div className="mt-5 space-y-4 rounded-xl border border-[#2a352e] bg-[#141b16] p-4">
+            <div className="flex items-center justify-between">
               <div>
-                <p className="coach-training__eyebrow">SESSION CONTENT</p>
-                <h3 id="selected-activities-title">Selected Activities</h3>
+                <p className="text-[10px] font-bold uppercase tracking-widest text-emerald-400">
+                  Flexible Session Plan
+                </p>
+                <h3 className="text-sm font-bold text-white">Exercises &amp; Duration</h3>
               </div>
-              <span className="coach-training__selected-count">
-                {selectedActivityDetails.length} selected
+              <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+                Total: {totalDrillMinutes} min
               </span>
             </div>
 
-            {selectedActivityDetails.length > 0 ? (
-              <>
-                <ul className="coach-training__selected-list">
-                  {selectedActivityDetails.map((activity) => (
-                    <li className="coach-training__selected-item" key={activity.id}>
-                      <div className="coach-training__selected-item-content">
-                        <span className="coach-training__selected-name">{activity.name}</span>
-                        <span className="coach-training__selected-duration">
-                          {activity.durationMinutes} min
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={`Edit duration for ${activity.name}`}
-                          onClick={() => startEditingDuration(activity)}
-                        >
-                          Edit duration
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Remove ${activity.name}`}
-                          onClick={() => toggleActivity(activity.id)}
-                        >
-                          Remove
-                        </button>
-                      </div>
-                      {editingActivityId === activity.id && (
-                        <div
-                          className="coach-training__duration-editor"
-                          role="group"
-                          aria-label={`Edit ${activity.name} duration`}
-                        >
-                          <label htmlFor={`activity-duration-${activity.id}`}>
-                            Duration in minutes
-                          </label>
-                          <div className="coach-training__duration-editor-controls">
-                            <input
-                              id={`activity-duration-${activity.id}`}
-                              type="number"
-                              min="1"
-                              step="1"
-                              inputMode="numeric"
-                              value={durationDraft}
-                              aria-invalid={!durationIsValid}
-                              onChange={(event) => setDurationDraft(event.target.value)}
-                            />
-                            <button
-                              type="button"
-                              disabled={!durationIsValid}
-                              onClick={(event) => saveActivityDuration(event, activity.id)}
-                            >
-                              Save
-                            </button>
-                            <button type="button" onClick={cancelDurationEdit}>Cancel</button>
-                          </div>
-                          {!durationIsValid && (
-                            <span className="coach-training__duration-error" role="status">
-                              Enter a positive whole number of minutes.
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-                <div className="coach-training__selected-total">
-                  <span>Total activity duration</span>
-                  <strong>{formatDuration(totalActivityMinutes)}</strong>
-                </div>
-              </>
-            ) : (
-              <p className="coach-training__selected-empty">
-                No activities selected yet. Choose suggested activities above to build this
-                session.
-              </p>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                aria-label="Custom exercise"
+                value={customDrillName}
+                onChange={(e) => setCustomDrillName(e.target.value)}
+                placeholder="Custom exercise (e.g. 1v1 Finishing, Shooting Drills)"
+                className="flex-1 rounded-lg border border-[#354239] bg-[#0B1117] px-3 py-2 text-xs text-white"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="number"
+                  min="1"
+                  aria-label="Custom exercise duration in minutes"
+                  value={customDrillMinutes}
+                  onChange={(e) => setCustomDrillMinutes(e.target.value)}
+                  className="w-20 rounded-lg border border-[#354239] bg-[#0B1117] px-2.5 py-2 text-xs text-white"
+                  title="Minutes"
+                />
+                <button
+                  type="button"
+                  onClick={addCustomDrill}
+                  className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                >
+                  + Add
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {suggestedActivities.map((activity) => (
+                <button
+                  key={activity.id}
+                  type="button"
+                  onClick={() => addPresetDrill(activity)}
+                  className="rounded-full border border-[#354239] bg-[#0B1117] px-2.5 py-1 text-[11px] text-slate-300 hover:border-emerald-400 hover:text-emerald-300"
+                >
+                  + {activity.name} ({activity.durationMinutes}m)
+                </button>
+              ))}
+            </div>
+
+            {drills.length > 0 && (
+              <div className="space-y-2 pt-1">
+                {drills.map((drill, index) => (
+                  <div
+                    key={drill.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#0B1117] px-3 py-2 text-xs"
+                  >
+                    <span className="font-medium text-white">
+                      {index + 1}. {drill.name}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="1"
+                        aria-label={`${drill.name} duration in minutes`}
+                        value={drill.durationMinutes}
+                        onChange={(e) => updateDrillMinutes(drill.id, e.target.value)}
+                        className="w-16 rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-center text-xs text-white"
+                      />
+                      <span className="text-slate-400">min</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${drill.name}`}
+                        onClick={() => removeDrill(drill.id)}
+                        className="text-red-400 hover:text-red-300"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
-          </section>
+          </div>
 
           <div className="coach-training__composer-footer">
-            <p>
-              Add a local-only session preview to exercise attendance. Real saving and publishing
-              remain disabled until the training service is connected.
-            </p>
+
             <div className="coach-training__composer-actions">
               <button
-                type="button"
+                type="submit"
+                disabled={savingSession}
                 className="coach-training__preview-session-button"
-                onClick={addPreviewSession}
               >
-                Add to preview schedule
-              </button>
-              <button type="button" className="coach-training__save-button" disabled>
-                Save session
+                {savingSession ? "Publishing..." : "Publish session"}
               </button>
             </div>
           </div>
-          {plannerError && (
-            <p className="coach-training__planner-error" role="alert">{plannerError}</p>
-          )}
-      </form>
+        </form>
+      )}
 
-      {isAttendanceOpen && selectedAttendanceSession ? (
-        <AttendanceChecker
-          key={selectedAttendanceSession.id}
-          session={selectedAttendanceSession}
-          sessions={previewSessions}
-          record={attendanceBySessionId[selectedAttendanceSession.id]}
-          onChangeSession={setSelectedAttendanceSessionId}
-          onChangeStatus={updateAttendance}
-          onMarkAllPresent={markSessionPresent}
-          onSave={saveAttendancePreview}
-          onClose={() => setIsAttendanceOpen(false)}
-        />
-      ) : (
-        <div className="coach-training__session-panel">
-        <div className="coach-training__session-heading">
-          <div>
-            <p className="coach-training__eyebrow">YOUR SCHEDULE</p>
-            <h2>Training sessions</h2>
-          </div>
-          <span className="coach-training__session-count">Schedule not connected</span>
-        </div>
-
-        <div className="coach-training__status-tabs" aria-label="Session status">
-          {sessionStatuses.map((status) => (
+      {/* Live Attendance Verification View */}
+      {activeSession ? (
+        <section className="coach-training__attendance">
+          <div className="coach-training__attendance-header">
+            <div>
+              <p className="coach-training__eyebrow">LIVE SESSION ATTENDANCE</p>
+              <h2>{activeSession.title}</h2>
+            </div>
             <button
               type="button"
-              aria-pressed={activeStatus === status}
-              className={activeStatus === status ? "is-active" : ""}
-              key={status}
-              onClick={() => setActiveStatus(status)}
+              className="coach-training__attendance-back"
+              onClick={() => setActiveSession(null)}
             >
-              {status}
+              Back to sessions
             </button>
-          ))}
-        </div>
-
-        {squadsError && (
-          <div className="coach-training__squad-error" role="alert">
-            <span>
-              {squads.length > 0
-                ? `Could not refresh squad information. Previously loaded squads remain available. ${squadsError}`
-                : squadsError}
-            </span>
-            <button type="button" onClick={onRetrySquads}>Try again</button>
           </div>
-        )}
 
-        {visibleSessions.length > 0 ? (
-          <div className="coach-training__preview-sessions">
-            {visibleSessions.map((session) => {
-              const record = attendanceBySessionId[session.id];
-              return (
+          {loadingAttendance ? (
+            <p className="mt-4 text-sm text-slate-400">Loading real squad roster...</p>
+          ) : attendance ? (
+            <>
+              <div className="coach-training__attendance-summary">
+                <div className="coach-training__attendance-stat">
+                  <span>Roster</span>
+                  <strong>{attendance.summary?.total ?? roster.length}</strong>
+                </div>
+                <div className="coach-training__attendance-stat coach-training__attendance-stat--present">
+                  <span>RSVP Attending</span>
+                  <strong>{attendance.summary?.attending ?? 0}</strong>
+                </div>
+                <div className="coach-training__attendance-stat coach-training__attendance-stat--late">
+                  <span>RSVP Late</span>
+                  <strong>{attendance.summary?.late ?? 0}</strong>
+                </div>
+                <div className="coach-training__attendance-stat coach-training__attendance-stat--absent">
+                  <span>RSVP Absent</span>
+                  <strong>{attendance.summary?.notAttending ?? 0}</strong>
+                </div>
+                <div className="coach-training__attendance-stat coach-training__attendance-stat--percentage">
+                  <span>Verified</span>
+                  <strong>{attendance.summary?.verified ?? 0}</strong>
+                </div>
+              </div>
+
+              <div className="coach-training__attendance-toolbar">
+                <label className="coach-training__attendance-search">
+                  Search squad players
+                  <input
+                    type="search"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search by player name or ELE ID..."
+                  />
+                </label>
+              </div>
+
+              <div className="coach-training__player-list">
+                <div className="coach-training__demo-roster-heading">
+                  <strong>Registered Squad Players</strong>
+                  <span>{filteredRoster.length} of {roster.length} shown</span>
+                </div>
+
+                {filteredRoster.length === 0 ? (
+                  <p className="coach-training__player-search-empty">
+                    No players found on this squad roster.
+                  </p>
+                ) : (
+                  filteredRoster.map((player) => (
+                    <article className="coach-training__player-row" key={player.userId}>
+                      <div className="coach-training__player-identity">
+                        <span className="coach-training__player-avatar" aria-hidden="true">
+                          {getInitials(player.displayName || player.username)}
+                        </span>
+                        <span className="coach-training__player-copy">
+                          <strong>{player.displayName || player.username}</strong>
+                          <small>
+                            {player.playerUuid} • RSVP: {player.playerRsvp || "NO_RESPONSE"}
+                            {player.playerReason ? ` ("${player.playerReason}")` : ""}
+                          </small>
+                        </span>
+                      </div>
+                      <span className="coach-training__player-number">
+                        {player.coachStatus || "UNVERIFIED"}
+                      </span>
+                      <label className="coach-training__player-status">
+                        <select
+                          className="coach-training__attendance-select"
+                          value={player.coachStatus || "UNVERIFIED"}
+                          onChange={(e) => handleVerifyPlayer(player.userId, e.target.value)}
+                        >
+                          <option value="UNVERIFIED" disabled>Verify status...</option>
+                          <option value="VERIFIED_PRESENT">Present</option>
+                          <option value="VERIFIED_LATE">Late</option>
+                          <option value="VERIFIED_ABSENT">Absent</option>
+                        </select>
+                      </label>
+                    </article>
+                  ))
+                )}
+              </div>
+            </>
+          ) : null}
+        </section>
+      ) : (
+        /* Real Sessions List */
+        <div className="coach-training__session-panel">
+          <div className="coach-training__session-heading">
+            <div>
+              <p className="coach-training__eyebrow">YOUR SCHEDULE</p>
+              <h2>Training sessions</h2>
+            </div>
+            {squads.length > 0 && (
+              <select
+                value={selectedSquadId}
+                onChange={(e) => setSelectedSquadId(e.target.value)}
+                className="rounded-lg border border-[#354239] bg-[#141b16] px-3 py-1.5 text-xs text-slate-200"
+              >
+                {squads.map((sq) => (
+                  <option key={sq.id} value={sq.id}>
+                    {sq.name || sq.teamName}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          {loadingSessions ? (
+            <p className="mt-4 text-sm text-slate-400">Loading sessions...</p>
+          ) : sessions.length > 0 ? (
+            <div className="coach-training__preview-sessions">
+              {sessions.map((session) => (
                 <article className="coach-training__preview-session" key={session.id}>
                   <div className="coach-training__preview-session-heading">
                     <div>
-                      <p className="coach-training__eyebrow">LOCAL PREVIEW SESSION</p>
+                      <p className="coach-training__eyebrow">SCHEDULED SESSION</p>
                       <h3>{session.title}</h3>
                     </div>
-                    <span className="coach-training__draft-badge">Preview only</span>
                   </div>
                   <div className="coach-training__preview-session-details">
-                    <span>{formatSessionDate(session.date)}</span>
-                    {session.startTime && (
-                      <span>
-                        {session.startTime}
-                        {session.endTime ? `–${session.endTime}` : ""}
-                      </span>
-                    )}
-                    <span>{session.squadAgeGroup === "DEMO" ? "Demo" : session.squadAgeGroup} · {session.squadName}</span>
-                    <span>{previewRosterTemplate.length} fictional demo players</span>
+                    <span>{formatDateTime(session.scheduledAt)}</span>
+                    {session.location && <span>{session.location}</span>}
+                    {session.drillsDescription && <span>{session.drillsDescription}</span>}
                   </div>
                   <div className="coach-training__preview-session-footer">
                     <span className="coach-training__attendance-record-status">
-                      Attendance: {getAttendanceRecordStatus(record)}
+                      Live roster verification
                     </span>
                     <button
                       type="button"
                       className="coach-training__attendance-open"
-                      onClick={() => {
-                        setSelectedAttendanceSessionId(session.id);
-                        setIsAttendanceOpen(true);
-                      }}
+                      onClick={() => loadAttendance(session)}
                     >
-                      {record?.savedAt ? "Review / correct attendance" : "Open attendance checker"}
+                      Open attendance
                     </button>
                   </div>
                 </article>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="coach-training__empty-state">
-            <span className="coach-training__empty-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6">
-                <rect x="3.5" y="5" width="17" height="16" rx="2" />
-                <path d="M7.5 3v4m9-4v4M3.5 9.5h17M8 14h3m2 0h3m-8 3h3" />
-              </svg>
-            </span>
-            <h3>No {activeStatus.toLowerCase()} sessions in this preview</h3>
-            <p>
-              Training sessions will appear here when session management is connected. You can
-              create local-only preview sessions to exercise attendance; nothing is published.
-            </p>
-            {!isComposerOpen && (
-              <button
-                type="button"
-                className="coach-training__empty-action"
-                onClick={() => setIsComposerOpen(true)}
-              >
-                Preview session planner
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-      )}
-    </section>
-  );
-}
-
-function AttendanceChecker({
-  session,
-  sessions,
-  record,
-  onChangeSession,
-  onChangeStatus,
-  onMarkAllPresent,
-  onSave,
-  onClose,
-}) {
-  const [search, setSearch] = useState("");
-  const [isConfirmingSave, setIsConfirmingSave] = useState(false);
-  const [validationMessage, setValidationMessage] = useState("");
-  const players = getPreviewRoster(session.squadId);
-  const draft = record?.draft ?? {};
-  const counts = attendanceStatuses.reduce(
-    (current, status) => ({
-      ...current,
-      [status.value]: players.filter((player) => draft[player.id] === status.value).length,
-    }),
-    {},
-  );
-  const markedCount = Object.values(counts).reduce((total, count) => total + count, 0);
-  const notMarkedCount = players.length - markedCount;
-  const attendancePercentage = players.length
-    ? Math.round((counts.present / players.length) * 100)
-    : 0;
-  const isSaved = attendanceIsSaved(record);
-  const matchingPlayers = players.filter((player) => {
-    const query = search.trim().toLowerCase();
-    return !query
-      || player.name.toLowerCase().includes(query)
-      || String(player.jerseyNumber).includes(query);
-  });
-
-  const requestSave = () => {
-    if (notMarkedCount > 0) {
-      setValidationMessage(
-        `Mark all ${players.length} preview players before saving. ${notMarkedCount} still need a status.`,
-      );
-      return;
-    }
-    setValidationMessage("");
-    setIsConfirmingSave(true);
-  };
-
-  const confirmSave = () => {
-    onSave(session.id, draft);
-    setIsConfirmingSave(false);
-  };
-
-  return (
-    <section className="coach-training__attendance" aria-labelledby="attendance-title">
-      <div className="coach-training__attendance-header">
-        <div>
-          <p className="coach-training__eyebrow">SESSION ATTENDANCE / PREVIEW</p>
-          <h2 id="attendance-title">{session.title}</h2>
-        </div>
-        <button
-          type="button"
-          className="coach-training__attendance-back"
-          onClick={onClose}
-        >
-          Back to sessions
-        </button>
-      </div>
-
-      <div className="coach-training__attendance-preview-note" role="status">
-        <strong>Demo roster only.</strong>
-        <span>
-          All four players below are fictional demo entries, not registered players. The real
-          squad roster will appear when player integration is connected.
-        </span>
-      </div>
-
-      <div className="coach-training__attendance-context">
-        <label className="coach-training__attendance-session-picker">
-          Select training session
-          <select
-            value={session.id}
-            onChange={(event) => onChangeSession(event.target.value)}
-          >
-            {sessions.map((item) => (
-              <option value={item.id} key={item.id}>
-                {item.title} · {formatSessionDate(item.date)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className="coach-training__attendance-context-item">
-          <span>Session date</span>
-          <strong>
-            {formatSessionDate(session.date)}
-            {session.startTime ? ` · ${session.startTime}` : ""}
-          </strong>
-        </div>
-        <div className="coach-training__attendance-context-item">
-          <span>Selected squad</span>
-          <strong>{session.squadAgeGroup} · {session.squadName}</strong>
-        </div>
-        <div className="coach-training__attendance-context-item">
-          <span>Expected players</span>
-          <strong>{players.length} preview entries</strong>
-        </div>
-        <div className="coach-training__attendance-context-item">
-          <span>Recording status</span>
-          <strong>{getAttendanceRecordStatus(record)}</strong>
-        </div>
-      </div>
-
-      <div className="coach-training__attendance-summary" aria-live="polite">
-        <div className="coach-training__attendance-stat coach-training__attendance-stat--total">
-          <span>Expected</span>
-          <strong>{players.length}</strong>
-          <small>preview players</small>
-        </div>
-        {attendanceStatuses.map((status) => (
-          <div
-            className={`coach-training__attendance-stat coach-training__attendance-stat--${status.value}`}
-            key={status.value}
-          >
-            <span>{status.label}</span>
-            <strong>{counts[status.value]}</strong>
-          </div>
-        ))}
-        <div className="coach-training__attendance-stat coach-training__attendance-stat--unmarked">
-          <span>Not marked</span>
-          <strong>{notMarkedCount}</strong>
-        </div>
-        <div className="coach-training__attendance-stat coach-training__attendance-stat--percentage">
-          <span>Present rate</span>
-          <strong>{attendancePercentage}%</strong>
-        </div>
-      </div>
-
-      <div className="coach-training__attendance-toolbar">
-        <label className="coach-training__attendance-search">
-          Search players
-          <input
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search demo player name or jersey number"
-          />
-        </label>
-        <button
-          type="button"
-          className="coach-training__mark-present"
-          onClick={() => {
-            onMarkAllPresent(session.id, players);
-            setValidationMessage("");
-          }}
-        >
-          Mark all present
-        </button>
-      </div>
-
-      <div className="coach-training__player-list">
-        <div className="coach-training__demo-roster-heading">
-          <strong>Fictional demo players</strong>
-          <span>{matchingPlayers.length} of {players.length} shown</span>
-        </div>
-        {matchingPlayers.length > 0 ? matchingPlayers.map((player) => {
-          const status = draft[player.id] ?? "";
-          return (
-            <article className="coach-training__player-row" key={player.id}>
-              <div className="coach-training__player-identity">
-                <span className="coach-training__player-avatar" aria-hidden="true">
-                  {player.initials}
-                </span>
-                <span className="coach-training__player-copy">
-                  <strong>{player.name}</strong>
-                  <small>Jersey #{player.jerseyNumber} · preview entry</small>
-                </span>
-              </div>
-              <span className="coach-training__player-number" aria-hidden="true">
-                #{player.jerseyNumber}
-              </span>
-              <label className="coach-training__player-status">
-                <span className="coach-training__visually-hidden">Attendance status</span>
-                <select
-                  aria-label={`Attendance status for ${player.name}`}
-                  className="coach-training__attendance-select"
-                  data-status={status || "unmarked"}
-                  value={status}
-                  onChange={(event) => {
-                    onChangeStatus(session.id, player.id, event.target.value);
-                    setValidationMessage("");
-                  }}
+              ))}
+            </div>
+          ) : (
+            <div className="coach-training__empty-state">
+              <h3>No training sessions scheduled yet</h3>
+              <p>Create your first session above so your squad players can RSVP.</p>
+              {!isComposerOpen && (
+                <button
+                  type="button"
+                  className="coach-training__empty-action"
+                  onClick={() => setIsComposerOpen(true)}
                 >
-                  <option value="">Not marked</option>
-                  {attendanceStatuses.map((option) => (
-                    <option value={option.value} key={option.value}>{option.label}</option>
-                  ))}
-                </select>
-              </label>
-            </article>
-          );
-        }) : (
-          <p className="coach-training__player-search-empty">
-            No preview players match "{search}".
-          </p>
-        )}
-      </div>
-
-      <div className="coach-training__attendance-footer">
-        <div>
-          <p>Changes are held in this page preview only; nothing is sent to Neon.</p>
-          {validationMessage && (
-            <span className="coach-training__attendance-validation" role="alert">
-              {validationMessage}
-            </span>
+                  Schedule first session
+                </button>
+              )}
+            </div>
           )}
         </div>
-        <button
-          type="button"
-          className="coach-training__attendance-save"
-          disabled={isSaved}
-          onClick={requestSave}
-        >
-          {isSaved
-            ? "Preview saved"
-            : record?.savedAt
-              ? "Save preview corrections"
-              : "Save preview attendance"}
-        </button>
-      </div>
-
-      {isConfirmingSave && (
-        <div className="coach-training__confirm-backdrop">
-          <div
-            className="coach-training__confirm-dialog"
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="attendance-confirm-title"
-            aria-describedby="attendance-confirm-description"
-          >
-            <p className="coach-training__eyebrow">PREVIEW CONFIRMATION</p>
-            <h3 id="attendance-confirm-title">Save attendance preview?</h3>
-            <p id="attendance-confirm-description">
-              This records the current statuses for {session.title} in this page preview only.
-              It will not be stored on the server or in Neon.
-            </p>
-            <div className="coach-training__confirm-actions">
-              <button type="button" onClick={() => setIsConfirmingSave(false)}>
-                Keep editing
-              </button>
-              <button type="button" onClick={confirmSave}>
-                Confirm preview save
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </section>
   );
 }
-
-export default CoachTraining;

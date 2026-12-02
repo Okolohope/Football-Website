@@ -5,3 +5,8 @@ venv/
 .env
 backend/.env*
 dist/
+
+# Ignore local environment files while keeping sanitized templates trackable.
+**/.env
+**/.env.*
+!**/.env.example

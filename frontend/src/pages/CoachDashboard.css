@@ -49,6 +49,12 @@
   text-decoration: none;
 }
 
+.coach-dashboard__brand img {
+  display: block;
+  width: 150px;
+  height: auto;
+}
+
 .coach-dashboard__brand-mark {
   display: grid;
   width: 37px;
@@ -999,6 +1005,10 @@
 
   .coach-dashboard__mobile-header .coach-dashboard__brand {
     color: #f2f7f3;
+  }
+
+  .coach-dashboard__mobile-header .coach-dashboard__brand img {
+    width: 130px;
   }
 
   .coach-dashboard__mobile-header .coach-dashboard__brand-mark {

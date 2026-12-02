@@ -12,6 +12,7 @@ import {
   saveTournamentWithBanner,
 } from "../services/tournamentSave";
 import "./CoachTournaments.css";
+import CoachTournamentWorkspace from "./CoachTournamentWorkspace";
 
 const tournamentStatuses = [
   "All Tournaments",
@@ -261,6 +262,7 @@ function CoachTournaments({ coach, getToken }) {
       ageCategory: String(formData.get("ageCategory") ?? ""),
       maxTeams,
       format: String(formData.get("format") ?? ""),
+      knockoutRule: String(formData.get("knockoutRule") ?? "TOP_TWO"),
       description: String(formData.get("description") ?? "").trim() || null,
       organizerContact: String(formData.get("organizerContact") ?? "").trim() || null,
     };
@@ -374,6 +376,7 @@ function CoachTournaments({ coach, getToken }) {
 
   return (
     <section className="coach-tournaments" aria-labelledby="coach-tournaments-title">
+      <CoachTournamentWorkspace />
       <header className="coach-tournaments__header">
         <div>
           <p className="coach-tournaments__breadcrumb">COACH WORKSPACE / TOURNAMENTS</p>
@@ -558,6 +561,18 @@ function CoachTournaments({ coach, getToken }) {
               ))}
             </div>
           </fieldset>
+
+          <label className="coach-tournaments__field">
+            Group knockout qualification
+            <select
+              name="knockoutRule"
+              defaultValue={editingTournament?.knockoutRule ?? "TOP_TWO"}
+            >
+              <option value="TOP_TWO">Top 2 per group</option>
+              <option value="TOP_TWO_PLUS_THIRDS">Top 2 + best third-place teams</option>
+            </select>
+            <small>Used only for Groups + Knockout tournaments.</small>
+          </label>
 
           <div className="coach-tournaments__form-grid">
             <label className="coach-tournaments__field coach-tournaments__field--wide">
@@ -758,6 +773,14 @@ function TournamentReview({
             <ReviewField label="Location" value={payload.location} />
             <ReviewField label="Age category" value={payload.ageCategory} />
             <ReviewField label="Tournament format" value={payload.format} />
+            {payload.format === "Groups + Knockout" && (
+              <ReviewField
+                label="Knockout qualification"
+                value={payload.knockoutRule === "TOP_TWO_PLUS_THIRDS"
+                  ? "Top 2 + best third-place teams"
+                  : "Top 2 per group"}
+              />
+            )}
             <ReviewField
               label="Description"
               value={payload.description}

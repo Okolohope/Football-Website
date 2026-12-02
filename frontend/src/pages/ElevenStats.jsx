@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useAuth } from "@clerk/clerk-react";
+import { GO_API_BASE } from "../services/apiBase";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8080";
+const API_URL = GO_API_BASE;
 
 export default function ElevenStats() {
   const { getToken } = useAuth();
@@ -30,15 +31,19 @@ export default function ElevenStats() {
   }, [getToken]);
 
   useEffect(() => {
-    if (query.trim().length < 2) { setSquads([]); return; }
+    if (query.trim().length < 2) return undefined;
+    let active = true;
     const timer = setTimeout(async () => {
       const token = await getToken();
       const response = await fetch(`${API_URL}/api/squads/search?q=${encodeURIComponent(query.trim())}`, {
         headers: token ? { Authorization: "Bearer " + token } : {},
       });
-      if (response.ok) setSquads(await response.json());
+      if (response.ok && active) setSquads(await response.json());
     }, 250);
-    return () => clearTimeout(timer);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [query, getToken]);
 
   if (error) return <section className="eleven-stats-page"><p className="eleven-feed-error">{error}</p></section>;
@@ -104,7 +109,7 @@ export default function ElevenStats() {
           <h2>Find a Squad</h2>
           <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search squad or SE-xxxx" />
           <div className="eleven-squad-results">
-            {squads.map((squad) => <button type="button" key={squad.code}><strong>{squad.name}</strong><small>{squad.code} · {squad.category === "UNIVERSITY_SCHOOL" ? "University" : "Regulated"}</small></button>)}
+            {query.trim().length >= 2 && squads.map((squad) => <button type="button" key={squad.code}><strong>{squad.name}</strong><small>{squad.code} · {squad.category === "UNIVERSITY_SCHOOL" ? "University" : "Regulated"}</small></button>)}
           </div>
         </section>
 

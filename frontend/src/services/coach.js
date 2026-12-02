@@ -1,6 +1,6 @@
-const COACH_API_URL = (
-  import.meta.env.VITE_COACH_API_URL || "http://127.0.0.1:8000"
-).replace(/\/+$/, "");
+import { COACH_API_BASE } from "./apiBase";
+
+const COACH_API_URL = COACH_API_BASE;
 
 export async function submitCoachOnboarding(form, teamLogo, token) {
   if (!token) {
@@ -106,6 +106,29 @@ export async function publishTournament(tournamentId, token) {
       { method: "POST" },
     ),
   );
+}
+
+export async function deleteTournament(tournamentId, token) {
+  if (!token) {
+    throw new Error("Your sign-in session has expired. Please sign in again.");
+  }
+  const response = await fetch(
+    `${COACH_API_URL}/api/coaches/tournaments/${encodeURIComponent(tournamentId)}`,
+    { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (!response.ok) {
+    const result = await response.json().catch(() => null);
+    throw new Error(formatTournamentError(result?.detail, response.status));
+  }
+}
+
+export async function listPublicTournaments() {
+  const response = await fetch(`${COACH_API_URL}/api/coaches/public/tournaments`);
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(formatTournamentError(result?.detail, response.status));
+  }
+  return Array.isArray(result) ? result : [];
 }
 
 export async function uploadTournamentBanner(tournamentId, file, token) {

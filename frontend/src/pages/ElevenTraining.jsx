@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@clerk/clerk-react";
+import { GO_API_BASE } from "../services/apiBase";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8080";
+const API_URL = GO_API_BASE;
 
 export default function ElevenTraining() {
   const { getToken } = useAuth();
@@ -10,15 +11,25 @@ export default function ElevenTraining() {
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
 
-  const load = async () => {
+  const load = useCallback(async () => {
     const token = await getToken();
     const response = await fetch(`${API_URL}/api/training`, {
       headers: token ? { Authorization: "Bearer " + token } : {},
     });
     if (response.ok) setSessions(await response.json());
-  };
+  }, [getToken]);
 
-  useEffect(() => { load(); }, [getToken]);
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const token = await getToken();
+      const response = await fetch(`${API_URL}/api/training`, {
+        headers: token ? { Authorization: "Bearer " + token } : {},
+      });
+      if (response.ok && active) setSessions(await response.json());
+    })();
+    return () => { active = false; };
+  }, [getToken]);
 
   const submitRsvp = async (session, rsvp, reasonText = "") => {
     if ((rsvp === "RUNNING_LATE" || rsvp === "NOT_ATTENDING") && !reasonText.trim()) {

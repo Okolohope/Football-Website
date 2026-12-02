@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
-import { useAuth, useUser } from "@clerk/clerk-react";
+import { useAuth } from "@clerk/clerk-react";
 import { useNavigate } from "react-router-dom";
-import { markCoachOnboardingComplete } from "../services/coachOnboardingState";
 import { submitCoachOnboarding } from "../services/coach";
 
 const ageGroups = [
@@ -28,7 +27,6 @@ const maxDate = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000)
 
 function CoachOnboarding() {
   const { getToken } = useAuth();
-  const { user } = useUser();
   const navigate = useNavigate();
   const [form, setForm] = useState(initialForm);
   const [logo, setLogo] = useState(null);
@@ -112,9 +110,8 @@ function CoachOnboarding() {
       if (!result.coach || !result.squad) {
         throw new Error("The coach service did not confirm your team was saved.");
       }
-      markCoachOnboardingComplete(user?.id);
       setSubmitted(true);
-      navigate("/coach", {
+      navigate("/coach/squad", {
         replace: true,
         state: { onboardingSuccess: true },
       });
@@ -131,8 +128,7 @@ function CoachOnboarding() {
         <div className="pointer-events-none absolute -right-10 top-0 -z-10 h-full w-44 skew-x-[-35deg] border-x-[18px] border-green-800/50 bg-green-700/20" />
         <div className="mx-auto flex max-w-7xl items-center gap-5 px-5 py-5 sm:px-8 lg:px-10">
           <div className="flex shrink-0 items-center gap-2.5 border-r border-white/40 pr-5 sm:pr-8">
-            <span className="grid h-10 w-10 place-items-center rounded-full border-2 border-white text-sm font-bold text-green-300">E</span>
-            <span className="text-xl font-bold tracking-wide">ELEVN</span>
+            <img src="/eleven-wordmark.png" alt="ELEVEN" className="h-auto w-36 sm:w-40" />
           </div>
           <div className="min-w-0 flex-1">
             <p className="text-xs font-bold uppercase tracking-wider text-green-400 sm:text-sm">Coach onboarding</p>
