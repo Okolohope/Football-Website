@@ -122,6 +122,12 @@ After applying migrations through 008, apply
 pre-registration. The migration adds the placeholder marker and permits
 high-entropy ELE UUIDs while retaining existing numeric IDs.
 
+After migrations 001–011, apply
+`../migrations/012_tournament_bracket_progression.sql` to enable tournament
+qualification rules, locked results, penalty shootouts, and knockout progression.
+Apply `../migrations/013_tournament_stage_management.sql` after 012 for stage
+labels and automatic third-place playoff slots.
+
 The `/api/coach` routes provide coach onboarding, assistant-coach invitations,
 squad creation and listing, registered-player search and invitations, roster
 and captain management, and player-stat updates. A coach creates an actual

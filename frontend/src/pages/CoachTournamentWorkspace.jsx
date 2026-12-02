@@ -3,6 +3,12 @@ import { useAuth } from "@clerk/clerk-react";
 import { coachApi } from "../services/elevnApi";
 import { downloadFixtureCardAsImage } from "../utils/fixtureImageExport";
 
+function localDateTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
 function TournamentFixtureCard({ fixture, tournamentName, tournamentCode, teams, onSwap, onSaveScore }) {
   const cardRef = useRef(null);
   const [editing, setEditing] = useState(false);
@@ -12,26 +18,39 @@ function TournamentFixtureCard({ fixture, tournamentName, tournamentCode, teams,
     awayTeamId: fixture.awayTeamId,
     groupName: fixture.groupName || "",
     venue: fixture.venue || "",
+    kickoffAt: localDateTime(fixture.kickoffAt),
+    status: fixture.status === "LIVE" ? "LIVE" : "SCHEDULED",
   });
   const [scoreForm, setScoreForm] = useState({
     homeScore: fixture.homeScore ?? 0,
     awayScore: fixture.awayScore ?? 0,
+    homePenalties: fixture.homePenalties ?? "",
+    awayPenalties: fixture.awayPenalties ?? "",
+    extraTime: fixture.extraTime ?? false,
+    motmUserId: fixture.motmUserId ?? "",
+    events: [],
   });
 
   return (
     <div className="rounded-xl border border-emerald-500/20 bg-[#141b16] p-4 space-y-3">
       <div ref={cardRef} className="rounded-lg border border-emerald-500/30 bg-[#0B1117] p-4">
         <div className="flex items-center justify-between text-[11px] uppercase tracking-widest text-emerald-400">
-          <span>{tournamentName} • {fixture.groupName || fixture.stage}</span>
+          <span>{tournamentName} • {fixture.matchLabel || fixture.groupName || fixture.stage}</span>
           <span>{tournamentCode}</span>
         </div>
         <div className="my-4 flex items-center justify-between gap-2 text-center">
-          <div className="flex-1 text-base font-bold text-white">{fixture.homeTeamName}</div>
+          <div className="flex-1 text-base font-bold text-white">{fixture.homeTeamName || fixture.homePlaceholder || "TBD"}</div>
           <div className="rounded bg-emerald-500/15 px-3 py-1 text-sm font-extrabold text-emerald-300">
-            {fixture.status === "COMPLETED" ? `${fixture.homeScore} - ${fixture.awayScore}` : "VS"}
+            {fixture.status === "COMPLETED" && fixture.homeScore != null
+              ? `${fixture.homeScore} - ${fixture.awayScore}${fixture.homePenalties != null ? ` (${fixture.homePenalties} - ${fixture.awayPenalties} pens)` : ""}`
+              : fixture.status === "COMPLETED" ? "BYE"
+              : fixture.status === "LIVE" ? "LIVE"
+              : "VS"}
           </div>
-          <div className="flex-1 text-base font-bold text-white">{fixture.awayTeamName}</div>
+          <div className="flex-1 text-base font-bold text-white">{fixture.awayTeamName || fixture.awayPlaceholder || "TBD"}</div>
         </div>
+        {fixture.isLocked && <p className="text-center text-[10px] font-semibold text-amber-400">Score locked</p>}
+        {fixture.motmUserId && <p className="text-center text-[10px] text-slate-400">Man of the Match: {fixture.motmUserId}</p>}
         <div className="flex items-center justify-between border-t border-white/10 pt-2 text-[11px] text-slate-400">
           <span>{fixture.kickoffAt ? new Date(fixture.kickoffAt).toLocaleString() : "Kickoff TBD"} • {fixture.venue || "Venue TBD"}</span>
           <span className="font-bold tracking-widest text-emerald-400">ELEVN</span>
@@ -45,18 +64,22 @@ function TournamentFixtureCard({ fixture, tournamentName, tournamentCode, teams,
         >
           Download Image
         </button>
-        <button
-          onClick={() => { setEditing((v) => !v); setScoring(false); }}
-          className="rounded-lg bg-white/10 px-2.5 py-1 text-xs font-semibold text-slate-200"
-        >
-          Swap / Edit
-        </button>
-        <button
-          onClick={() => { setScoring((v) => !v); setEditing(false); }}
-          className="rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-bold text-slate-950"
-        >
-          Enter Score
-        </button>
+        {!fixture.isLocked && fixture.homeTeamId && fixture.awayTeamId && (
+          <>
+            <button
+              onClick={() => { setEditing((v) => !v); setScoring(false); }}
+              className="rounded-lg bg-white/10 px-2.5 py-1 text-xs font-semibold text-slate-200"
+            >
+              Swap / Edit
+            </button>
+            <button
+              onClick={() => { setScoring((v) => !v); setEditing(false); }}
+              className="rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-bold text-slate-950"
+            >
+              Enter Score
+            </button>
+          </>
+        )}
       </div>
 
       {editing && (
@@ -69,8 +92,25 @@ function TournamentFixtureCard({ fixture, tournamentName, tournamentCode, teams,
           </select>
           <input placeholder="Group (e.g. Group A)" value={swapForm.groupName} onChange={(e) => setSwapForm({ ...swapForm, groupName: e.target.value })} className="rounded border border-[#354239] bg-[#141b16] px-2 py-1.5 text-xs" />
           <input placeholder="Venue" value={swapForm.venue} onChange={(e) => setSwapForm({ ...swapForm, venue: e.target.value })} className="rounded border border-[#354239] bg-[#141b16] px-2 py-1.5 text-xs" />
+          <label className="text-xs text-slate-400">
+            Kickoff time
+            <input type="datetime-local" value={swapForm.kickoffAt} onChange={(e) => setSwapForm({ ...swapForm, kickoffAt: e.target.value })} className="mt-1 w-full rounded border border-[#354239] bg-[#141b16] px-2 py-1.5 text-xs text-slate-100" />
+          </label>
+          <label className="text-xs text-slate-400">
+            Match status
+            <select value={swapForm.status} onChange={(e) => setSwapForm({ ...swapForm, status: e.target.value })} className="mt-1 w-full rounded border border-[#354239] bg-[#141b16] px-2 py-1.5 text-xs text-slate-100">
+              <option value="SCHEDULED">Scheduled</option>
+              <option value="LIVE">Live</option>
+            </select>
+          </label>
           <button
-            onClick={async () => { await onSwap(fixture.id, swapForm); setEditing(false); }}
+            onClick={async () => {
+              await onSwap(fixture.id, {
+                ...swapForm,
+                kickoffAt: swapForm.kickoffAt ? new Date(swapForm.kickoffAt).toISOString() : null,
+              });
+              setEditing(false);
+            }}
             className="md:col-span-2 rounded bg-emerald-500 py-1.5 text-xs font-bold text-slate-950"
           >
             Save Matchup Changes
@@ -78,16 +118,67 @@ function TournamentFixtureCard({ fixture, tournamentName, tournamentCode, teams,
         </div>
       )}
 
-      {scoring && (
-        <div className="flex items-center gap-2 rounded-lg bg-[#0B1117] p-3">
-          <input type="number" min="0" value={scoreForm.homeScore} onChange={(e) => setScoreForm({ ...scoreForm, homeScore: Number(e.target.value) })} className="w-16 rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-center text-sm" />
-          <span className="text-xs text-slate-400">vs</span>
-          <input type="number" min="0" value={scoreForm.awayScore} onChange={(e) => setScoreForm({ ...scoreForm, awayScore: Number(e.target.value) })} className="w-16 rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-center text-sm" />
+      {scoring && !fixture.isLocked && (
+        <div className="space-y-3 rounded-lg bg-[#0B1117] p-3">
+          <div className="flex items-center gap-2">
+            <input type="number" min="0" value={scoreForm.homeScore} onChange={(e) => setScoreForm({ ...scoreForm, homeScore: Number(e.target.value) })} className="w-16 rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-center text-sm" />
+            <span className="text-xs text-slate-400">vs</span>
+            <input type="number" min="0" value={scoreForm.awayScore} onChange={(e) => setScoreForm({ ...scoreForm, awayScore: Number(e.target.value) })} className="w-16 rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-center text-sm" />
+            {["KNOCKOUT", "THIRD_PLACE"].includes(fixture.stage) && scoreForm.homeScore === scoreForm.awayScore && (
+              <>
+                <input aria-label="Home penalty score" type="number" min="0" value={scoreForm.homePenalties} onChange={(e) => setScoreForm({ ...scoreForm, homePenalties: e.target.value })} placeholder="Pens" className="w-16 rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-center text-sm" />
+                <input aria-label="Away penalty score" type="number" min="0" value={scoreForm.awayPenalties} onChange={(e) => setScoreForm({ ...scoreForm, awayPenalties: e.target.value })} placeholder="Pens" className="w-16 rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-center text-sm" />
+              </>
+            )}
+          </div>
+          <label className="flex items-center gap-2 text-xs">
+            <input type="checkbox" checked={scoreForm.extraTime} onChange={(e) => setScoreForm({ ...scoreForm, extraTime: e.target.checked })} />
+            Extra time played
+          </label>
+          <label className="block text-xs">
+            Man of the match user ID
+            <input value={scoreForm.motmUserId} onChange={(e) => setScoreForm({ ...scoreForm, motmUserId: e.target.value })} className="mt-1 w-full rounded border border-[#354239] bg-[#141b16] px-2 py-1" />
+          </label>
+          {scoreForm.events.map((event, index) => (
+            <div key={`${index}-${event.eventType}`} className="grid gap-2 md:grid-cols-4">
+              <select value={event.eventType} onChange={(e) => setScoreForm({ ...scoreForm, events: scoreForm.events.map((item, i) => i === index ? { ...item, eventType: e.target.value } : item) })} className="rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-xs">
+                <option value="GOAL">Goal</option>
+                <option value="ASSIST">Assist</option>
+              </select>
+              <input aria-label="Player user ID" value={event.playerUserId} onChange={(e) => setScoreForm({ ...scoreForm, events: scoreForm.events.map((item, i) => i === index ? { ...item, playerUserId: e.target.value } : item) })} placeholder="Player user ID" className="rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-xs" />
+              <select value={event.teamId} onChange={(e) => setScoreForm({ ...scoreForm, events: scoreForm.events.map((item, i) => i === index ? { ...item, teamId: e.target.value } : item) })} className="rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-xs">
+                <option value="">Team (optional)</option>
+                <option value={fixture.homeTeamId}>{fixture.homeTeamName}</option>
+                <option value={fixture.awayTeamId}>{fixture.awayTeamName}</option>
+              </select>
+              <input type="number" min="1" max="130" value={event.minute} onChange={(e) => setScoreForm({ ...scoreForm, events: scoreForm.events.map((item, i) => i === index ? { ...item, minute: e.target.value } : item) })} placeholder="Minute" className="rounded border border-[#354239] bg-[#141b16] px-2 py-1 text-xs" />
+            </div>
+          ))}
+          <button type="button" onClick={() => setScoreForm({ ...scoreForm, events: [...scoreForm.events, { eventType: "GOAL", playerUserId: "", teamId: "", minute: "" }] })} className="rounded bg-white/10 px-3 py-1.5 text-xs">
+            Add goal or assist
+          </button>
           <button
-            onClick={async () => { await onSaveScore(fixture.id, scoreForm); setScoring(false); }}
-            className="ml-auto rounded bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950"
+            onClick={async () => {
+              const saved = await onSaveScore(fixture.id, {
+                ...scoreForm,
+                homePenalties: ["KNOCKOUT", "THIRD_PLACE"].includes(fixture.stage) && scoreForm.homeScore === scoreForm.awayScore && scoreForm.homePenalties !== ""
+                  ? Number(scoreForm.homePenalties)
+                  : null,
+                awayPenalties: ["KNOCKOUT", "THIRD_PLACE"].includes(fixture.stage) && scoreForm.homeScore === scoreForm.awayScore && scoreForm.awayPenalties !== ""
+                  ? Number(scoreForm.awayPenalties)
+                  : null,
+                motmUserId: scoreForm.motmUserId || null,
+                events: scoreForm.events.filter((event) => event.playerUserId).map((event) => ({
+                  ...event,
+                  teamId: event.teamId || null,
+                  minute: event.minute === "" ? null : Number(event.minute),
+                })),
+              });
+              if (saved) setScoring(false);
+            }}
+            className="w-full rounded bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950"
           >
-            Save Final Score
+            Lock & Save Final Score
           </button>
         </div>
       )}
@@ -99,6 +190,7 @@ export default function CoachTournaments() {
   const { getToken } = useAuth();
   const [topTab, setTopTab] = useState("mine"); // mine | available
   const [workspaceTab, setWorkspaceTab] = useState("overview"); // overview | teams | fixtures | standings | scorers
+  const [fixtureFilter, setFixtureFilter] = useState("ALL");
 
   const [myTournaments, setMyTournaments] = useState([]);
   const [available, setAvailable] = useState([]);
@@ -207,15 +299,49 @@ export default function CoachTournaments() {
       await coachApi.post(`/api/coach/tournaments/${active.id}/teams/manual`, manualTeam, getToken);
       setManualTeam({ squadCode: "", manualTeamName: "", groupName: "" });
       await refreshWorkspace(active.id);
-      setNotice("Team added and approved!");
+      setNotice("Team added and approved. Regenerate fixtures if the schedule was cleared.");
     } catch (e) {
       setError(e.message);
     }
   }
 
   async function handleTeamDecision(teamId, status) {
-    await coachApi.patch(`/api/coach/tournaments/${active.id}/teams/${teamId}`, { status }, getToken);
-    await refreshWorkspace(active.id);
+    try {
+      await coachApi.patch(`/api/coach/tournaments/${active.id}/teams/${teamId}`, { status }, getToken);
+      await refreshWorkspace(active.id);
+      setNotice("Team updated. Regenerate fixtures if the schedule was cleared.");
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function handleTeamGroupChange(team, groupName) {
+    if (!groupName || groupName === team.groupName) return;
+    try {
+      await coachApi.patch(
+        `/api/coach/tournaments/${active.id}/teams/${team.id}`,
+        { status: team.status, groupName },
+        getToken,
+      );
+      await refreshWorkspace(active.id);
+      setNotice("Group updated. Regenerate fixtures if the schedule was cleared.");
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function handleRemoveTeam(team) {
+    if (!window.confirm(`Remove ${team.teamName}? Unplayed fixtures will be cleared and need to be regenerated.`)) return;
+    try {
+      await coachApi.delete(
+        `/api/coach/tournaments/${active.id}/teams/${team.id}`,
+        getToken,
+      );
+      await refreshWorkspace(active.id);
+      setNotice(`${team.teamName} removed. Regenerate fixtures to update the schedule.`);
+    } catch (e) {
+      setError(e.message);
+    }
   }
 
   async function handleGenerateFixtures() {
@@ -236,10 +362,50 @@ export default function CoachTournaments() {
   }
 
   async function handleSaveScore(fixtureId, payload) {
-    await coachApi.patch(`/api/coach/tournaments/${active.id}/fixtures/${fixtureId}/result`, payload, getToken);
-    await refreshWorkspace(active.id);
-    setNotice("Match score saved — standings updated!");
+    try {
+      await coachApi.patch(`/api/coach/tournaments/${active.id}/fixtures/${fixtureId}/result`, payload, getToken);
+      setNotice("Match score locked and recorded!");
+      setError("");
+      try {
+        await refreshWorkspace(active.id);
+      } catch (e) {
+        setError(e.message);
+      }
+      return true;
+    } catch (e) {
+      setError(e.message);
+      return false;
+    }
   }
+
+  const visibleFixtures = fixtures.filter((fixture) => (
+    fixtureFilter === "ALL"
+      || (fixtureFilter === "GROUP" && ["GROUP", "LEAGUE"].includes(fixture.stage))
+      || (fixtureFilter === "THIRD_PLACE" && fixture.stage === "THIRD_PLACE")
+      || (fixtureFilter.startsWith("ROUND-")
+        && fixture.stage === "KNOCKOUT"
+        && fixture.roundNumber === Number(fixtureFilter.slice(6)))
+  ));
+  const groupOptions = [...new Set([
+    ...teams.map((team) => team.groupName).filter(Boolean),
+    ...Array.from({ length: 8 }, (_, index) => `Group ${String.fromCharCode(65 + index)}`),
+  ])].sort();
+  const fixtureTabs = [
+    { value: "ALL", label: "All" },
+    ...(fixtures.some((fixture) => ["GROUP", "LEAGUE"].includes(fixture.stage))
+      ? [{ value: "GROUP", label: "Group Stage" }]
+      : []),
+    ...[...new Set(
+      fixtures.filter((fixture) => fixture.stage === "KNOCKOUT").map((fixture) => fixture.roundNumber),
+    )].sort((a, b) => a - b).map((roundNumber) => ({
+      value: `ROUND-${roundNumber}`,
+      label: fixtures.find((fixture) => fixture.stage === "KNOCKOUT" && fixture.roundNumber === roundNumber)?.matchLabel
+        || `Round ${roundNumber}`,
+    })),
+    ...(fixtures.some((fixture) => fixture.stage === "THIRD_PLACE")
+      ? [{ value: "THIRD_PLACE", label: "Third Place Playoff" }]
+      : []),
+  ];
 
   return (
     <div className="space-y-6 text-slate-100">
@@ -292,7 +458,10 @@ export default function CoachTournaments() {
             <div className="flex flex-wrap items-center gap-3">
               <select
                 value={active?.id || ""}
-                onChange={(e) => setActive(myTournaments.find((t) => t.id === e.target.value))}
+                onChange={(e) => {
+                  setActive(myTournaments.find((t) => t.id === e.target.value));
+                  setFixtureFilter("ALL");
+                }}
                 className="rounded-lg border border-[#354239] bg-[#141b16] px-3 py-2 text-sm"
               >
                 {myTournaments.map((t) => <option key={t.id} value={t.id}>{t.name} ({t.tournamentCode || "Draft"})</option>)}
@@ -340,22 +509,49 @@ export default function CoachTournaments() {
                   <form onSubmit={handleAddManualTeam} className="grid gap-3 rounded-xl border border-[#2a352e] bg-[#141b16] p-4 md:grid-cols-4">
                     <input placeholder="Squad ID (SE-xxxx)" value={manualTeam.squadCode} onChange={(e) => setManualTeam({ ...manualTeam, squadCode: e.target.value })} className="rounded-lg border border-[#354239] bg-[#0B1117] px-3 py-2 text-sm" />
                     <input placeholder="Or Manual Team Name" value={manualTeam.manualTeamName} onChange={(e) => setManualTeam({ ...manualTeam, manualTeamName: e.target.value })} className="rounded-lg border border-[#354239] bg-[#0B1117] px-3 py-2 text-sm" />
-                    <input placeholder="Group (optional)" value={manualTeam.groupName} onChange={(e) => setManualTeam({ ...manualTeam, groupName: e.target.value })} className="rounded-lg border border-[#354239] bg-[#0B1117] px-3 py-2 text-sm" />
+                    <label className="text-xs text-slate-400">
+                      Group (optional)
+                      <input list="tournament-group-options" placeholder="e.g. Group A" value={manualTeam.groupName} onChange={(e) => setManualTeam({ ...manualTeam, groupName: e.target.value })} className="mt-1 w-full rounded-lg border border-[#354239] bg-[#0B1117] px-3 py-2 text-sm text-slate-100" />
+                    </label>
+                    <datalist id="tournament-group-options">
+                      {groupOptions.map((group) => <option key={group} value={group} />)}
+                    </datalist>
                     <button type="submit" className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950">Add Team</button>
                   </form>
+                  <p className="text-xs text-slate-400">
+                    Approved teams: {teams.filter((team) => team.status === "APPROVED").length} / {active.maxTeams}
+                    {" · "}Pending: {teams.filter((team) => team.status === "PENDING").length}
+                  </p>
                   <div className="space-y-2">
                     {teams.map((tm) => (
-                      <div key={tm.id} className="flex items-center justify-between rounded-lg border border-[#2a352e] bg-[#141b16] p-3">
+                      <div key={tm.id} className="flex flex-col gap-3 rounded-lg border border-[#2a352e] bg-[#141b16] p-3 sm:flex-row sm:items-center sm:justify-between">
                         <div>
                           <span className="font-semibold">{tm.teamName}</span>
-                          <span className="ml-2 text-xs text-slate-400">{tm.squadCode || "Manual"} • {tm.groupName || "Unassigned"} • {tm.status}</span>
+                          <span className="ml-2 text-xs text-slate-400">{tm.squadCode || "Manual"} • {tm.status}</span>
+                          <span className="ml-2 inline-flex rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-300">
+                            {tm.groupName || "Unassigned"}
+                          </span>
                         </div>
-                        {tm.status === "PENDING" && (
-                          <div className="flex gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            aria-label={`Group for ${tm.teamName}`}
+                            value={tm.groupName || ""}
+                            onChange={(event) => handleTeamGroupChange(tm, event.target.value)}
+                            className="min-w-32 rounded border border-[#354239] bg-[#0B1117] px-2 py-1 text-xs"
+                          >
+                            <option value="" disabled>Assign group</option>
+                            {groupOptions.map((group) => <option key={group} value={group}>{group}</option>)}
+                          </select>
+                          {tm.status === "PENDING" && (
+                            <>
                             <button onClick={() => handleTeamDecision(tm.id, "APPROVED")} className="rounded bg-emerald-500 px-3 py-1 text-xs font-bold text-slate-950">Approve</button>
                             <button onClick={() => handleTeamDecision(tm.id, "REJECTED")} className="rounded bg-red-500/20 px-3 py-1 text-xs text-red-300">Reject</button>
-                          </div>
-                        )}
+                            </>
+                          )}
+                          <button onClick={() => handleRemoveTeam(tm)} className="rounded border border-red-500/40 px-3 py-1 text-xs text-red-300 hover:bg-red-500/10">
+                            Remove
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -364,11 +560,26 @@ export default function CoachTournaments() {
 
               {workspaceTab === "fixtures" && (
                 <div className="space-y-4">
-                  <button onClick={handleGenerateFixtures} className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950">
-                    Auto-Generate Fixtures
-                  </button>
-                  <div className="grid gap-4 md:grid-cols-2">
-                    {fixtures.map((f) => (
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <button onClick={handleGenerateFixtures} className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950">
+                      Auto-Generate Fixtures
+                    </button>
+                    <div className="max-w-full overflow-x-auto rounded-lg border border-[#2a352e] bg-[#141b16] p-1">
+                      <div className="flex min-w-max gap-1">
+                        {fixtureTabs.map((tab) => (
+                        <button key={tab.value} onClick={() => setFixtureFilter(tab.value)} className={`whitespace-nowrap rounded px-3 py-1 text-xs font-bold ${fixtureFilter === tab.value ? "bg-emerald-500 text-slate-950" : "text-slate-400"}`}>
+                          {tab.label}
+                        </button>
+                      ))}
+                      </div>
+                    </div>
+                  </div>
+                  {!visibleFixtures.length ? (
+                    <p className="rounded-lg border border-[#2a352e] bg-[#141b16] p-4 text-sm text-slate-400">
+                      No fixtures in this stage yet.
+                    </p>
+                  ) : <div className="grid gap-4 md:grid-cols-2">
+                    {visibleFixtures.map((f) => (
                       <TournamentFixtureCard
                         key={f.id}
                         fixture={f}
@@ -379,7 +590,7 @@ export default function CoachTournaments() {
                         onSaveScore={handleSaveScore}
                       />
                     ))}
-                  </div>
+                  </div>}
                 </div>
               )}
 

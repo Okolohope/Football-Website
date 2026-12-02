@@ -138,6 +138,11 @@ class TournamentFormat(StrEnum):
     GROUPS_KNOCKOUT = "Groups + Knockout"
 
 
+class KnockoutRule(StrEnum):
+    TOP_TWO = "TOP_TWO"
+    TOP_TWO_PLUS_THIRDS = "TOP_TWO_PLUS_THIRDS"
+
+
 class TournamentStatus(StrEnum):
     DRAFT = "draft"
     PUBLISHED = "published"
@@ -180,6 +185,11 @@ class TournamentCreateInput(BaseModel):
         serialization_alias="maxTeams",
     )
     format: TournamentFormat
+    knockout_rule: KnockoutRule = Field(
+        default=KnockoutRule.TOP_TWO,
+        validation_alias=AliasChoices("knockoutRule", "knockout_rule"),
+        serialization_alias="knockoutRule",
+    )
     organiser_contact: TournamentContact = Field(
         default=None,
         validation_alias=AliasChoices("organizerContact", "organiser_contact"),
@@ -239,6 +249,11 @@ class TournamentUpdateInput(BaseModel):
         serialization_alias="maxTeams",
     )
     format: TournamentFormat | None = None
+    knockout_rule: KnockoutRule | None = Field(
+        default=None,
+        validation_alias=AliasChoices("knockoutRule", "knockout_rule"),
+        serialization_alias="knockoutRule",
+    )
     organiser_contact: TournamentContact = Field(
         default=None,
         validation_alias=AliasChoices("organizerContact", "organiser_contact"),
@@ -281,6 +296,7 @@ class Tournament(BaseModel):
     age_category: TournamentAgeCategory = Field(serialization_alias="ageCategory")
     max_teams: int = Field(serialization_alias="maxTeams")
     format: TournamentFormat
+    knockout_rule: KnockoutRule = Field(serialization_alias="knockoutRule")
     organiser_contact: str | None = Field(serialization_alias="organizerContact")
     status: TournamentStatus
     created_at: datetime = Field(serialization_alias="createdAt")

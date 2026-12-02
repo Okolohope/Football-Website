@@ -1,6 +1,6 @@
 import itertools
 import math
-import secrets
+from collections import defaultdict
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -82,12 +82,353 @@ class MatchEventInput(BaseModel):
     player_user_id: UUID = Field(alias="playerUserId")
     event_type: Literal["GOAL", "ASSIST"] = Field(alias="eventType")
     minute: int | None = Field(default=None, ge=1, le=130)
+    team_id: UUID | None = Field(default=None, alias="teamId")
 
     model_config = {"populate_by_name": True}
 
 
 class FixtureResultInput(ScoreInput):
+    home_penalties: int | None = Field(default=None, ge=0, alias="homePenalties")
+    away_penalties: int | None = Field(default=None, ge=0, alias="awayPenalties")
+    extra_time: bool = Field(default=False, alias="extraTime")
+    motm_user_id: UUID | None = Field(default=None, alias="motmUserId")
     events: list[MatchEventInput] = Field(default_factory=list)
+
+
+def _group_label(index: int) -> str:
+    label = ""
+    while index >= 0:
+        label = chr(index % 26 + 65) + label
+        index = index // 26 - 1
+    return f"Group {label}"
+
+
+def _round_robin_rounds(team_ids: list[UUID]) -> list[list[tuple[UUID, UUID]]]:
+    rotation: list[UUID | None] = list(team_ids)
+    if len(rotation) % 2:
+        rotation.append(None)
+    rounds = []
+    for _ in range(len(rotation) - 1):
+        matches = [
+            (rotation[index], rotation[-index - 1])
+            for index in range(len(rotation) // 2)
+            if rotation[index] is not None and rotation[-index - 1] is not None
+        ]
+        rounds.append(matches)
+        rotation = [rotation[0], rotation[-1], *rotation[1:-1]]
+    return rounds
+
+
+def _rank_group_qualifiers(teams: list[dict], fixtures: list[dict], rule: str) -> list[dict]:
+    grouped = defaultdict(list)
+    stats = {
+        team["id"]: {"points": 0, "goals_for": 0, "goals_against": 0}
+        for team in teams
+    }
+    for team in teams:
+        grouped[team["group_name"]].append(team)
+
+    for fixture in fixtures:
+        home, away = fixture["home_team_id"], fixture["away_team_id"]
+        home_score, away_score = fixture["home_score"], fixture["away_score"]
+        stats[home]["goals_for"] += home_score
+        stats[home]["goals_against"] += away_score
+        stats[away]["goals_for"] += away_score
+        stats[away]["goals_against"] += home_score
+        if home_score > away_score:
+            stats[home]["points"] += 3
+        elif away_score > home_score:
+            stats[away]["points"] += 3
+        else:
+            stats[home]["points"] += 1
+            stats[away]["points"] += 1
+
+    def base_key(team: dict) -> tuple:
+        team_stats = stats[team["id"]]
+        return (
+            -team_stats["points"],
+            -(team_stats["goals_for"] - team_stats["goals_against"]),
+            -team_stats["goals_for"],
+        )
+
+    group_rankings = {}
+    for group_name, members in grouped.items():
+        ordered = sorted(members, key=lambda team: (*base_key(team), team["team_name"], str(team["id"])))
+        start = 0
+        while start < len(ordered):
+            end = start + 1
+            while end < len(ordered) and base_key(ordered[start]) == base_key(ordered[end]):
+                end += 1
+            tied = ordered[start:end]
+            if len(tied) == 2:
+                first, second = tied
+
+                def head_to_head_key(team: dict, opponent: dict) -> tuple:
+                    points = goals_for = goals_against = 0
+                    for match in fixtures:
+                        if {match["home_team_id"], match["away_team_id"]} != {team["id"], opponent["id"]}:
+                            continue
+                        is_home = match["home_team_id"] == team["id"]
+                        scored = match["home_score"] if is_home else match["away_score"]
+                        conceded = match["away_score"] if is_home else match["home_score"]
+                        goals_for += scored
+                        goals_against += conceded
+                        points += 3 if scored > conceded else 1 if scored == conceded else 0
+                    return points, goals_for - goals_against, goals_for
+
+                if head_to_head_key(second, first) > head_to_head_key(first, second):
+                    ordered[start:end] = [second, first]
+            start = end
+        group_rankings[group_name] = ordered
+
+    winners = sorted(
+        (ranking[0] for ranking in group_rankings.values()),
+        key=lambda team: (*base_key(team), team["team_name"], str(team["id"])),
+    )
+    runners_up = sorted(
+        (ranking[1] for ranking in group_rankings.values() if len(ranking) > 1),
+        key=lambda team: (*base_key(team), team["team_name"], str(team["id"])),
+    )
+    qualifiers = winners + runners_up
+    if rule == "TOP_TWO_PLUS_THIRDS":
+        target = 1 << (len(qualifiers) - 1).bit_length()
+        third_places = sorted(
+            (ranking[2] for ranking in group_rankings.values() if len(ranking) > 2),
+            key=lambda team: (*base_key(team), team["team_name"], str(team["id"])),
+        )
+        qualifiers.extend(third_places[: max(0, target - len(qualifiers))])
+    return qualifiers
+
+
+def _cross_group_pairs(seeds: list[dict]) -> tuple[list[dict], list[tuple[dict, dict]]]:
+    slot_count = 1 << (len(seeds) - 1).bit_length()
+    byes = seeds[: slot_count - len(seeds)]
+    remaining = list(seeds[len(byes):])
+    pairs = []
+    while remaining:
+        home = remaining.pop(0)
+        opponent_index = None
+        for index in range(len(remaining) - 1, -1, -1):
+            if remaining[index]["group_name"] == home["group_name"]:
+                continue
+            groups = defaultdict(int)
+            for team in remaining[:index] + remaining[index + 1:]:
+                groups[team["group_name"]] += 1
+            if not groups or max(groups.values()) * 2 <= len(remaining) - 1:
+                opponent_index = index
+                break
+        if opponent_index is None:
+            opponent_index = next(
+                (index for index in range(len(remaining) - 1, -1, -1)
+                 if remaining[index]["group_name"] != home["group_name"]),
+                len(remaining) - 1,
+            )
+        pairs.append((home, remaining.pop(opponent_index)))
+    return byes, pairs
+
+
+def _knockout_winner(
+    home_team_id: UUID,
+    away_team_id: UUID,
+    home_score: int,
+    away_score: int,
+    home_penalties: int | None,
+    away_penalties: int | None,
+) -> UUID:
+    if (home_penalties is None) != (away_penalties is None):
+        raise HTTPException(status_code=422, detail="Enter penalty scores for both teams")
+    if home_score == away_score:
+        if home_penalties is None or home_penalties == away_penalties:
+            raise HTTPException(
+                status_code=422,
+                detail="A tied knockout match requires different penalty scores",
+            )
+        return home_team_id if home_penalties > away_penalties else away_team_id
+    if home_penalties is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Penalty scores are only valid when the match score is tied",
+        )
+    return home_team_id if home_score > away_score else away_team_id
+
+
+def _knockout_round_label(round_number: int, round_count: int) -> str:
+    teams_in_round = 1 << (round_count - round_number + 1)
+    if teams_in_round == 2:
+        return "Final"
+    if teams_in_round == 4:
+        return "Semi-Finals"
+    if teams_in_round == 8:
+        return "Quarter-Finals"
+    return f"Round of {teams_in_round}"
+
+
+def _create_knockout_bracket(conn, tournament_id: UUID, qualifiers: list[dict]) -> int:
+    byes, pairings = _cross_group_pairs(qualifiers)
+    slot_count = 1 << (len(qualifiers) - 1).bit_length()
+    round_count = slot_count.bit_length() - 1
+    round_one = []
+    for team in byes:
+        row = conn.execute(
+            """
+            INSERT INTO tournament_fixtures (
+                tournament_id, stage, round_number, home_team_id, away_placeholder,
+                winner_team_id, match_label, status, is_locked
+            )
+            VALUES (%s, 'KNOCKOUT', 1, %s, 'BYE', %s, %s, 'COMPLETED', TRUE)
+            RETURNING id
+            """,
+            (tournament_id, team["id"], team["id"], _knockout_round_label(1, round_count)),
+        ).fetchone()
+        round_one.append(row["id"])
+    for home, away in pairings:
+        row = conn.execute(
+            """
+            INSERT INTO tournament_fixtures (
+                tournament_id, stage, round_number, home_team_id, away_team_id, match_label
+            )
+            VALUES (%s, 'KNOCKOUT', 1, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                tournament_id,
+                home["id"],
+                away["id"],
+                _knockout_round_label(1, round_count),
+            ),
+        ).fetchone()
+        round_one.append(row["id"])
+
+    all_fixture_ids = list(round_one)
+    rounds = [round_one]
+    previous_round = round_one
+    for round_number in range(2, round_count + 1):
+        next_round = []
+        for index in range(0, len(previous_round), 2):
+            home_match_id, away_match_id = previous_round[index:index + 2]
+            row = conn.execute(
+                """
+                INSERT INTO tournament_fixtures (
+                    tournament_id, stage, round_number, home_placeholder, away_placeholder,
+                    match_label
+                )
+                VALUES (%s, 'KNOCKOUT', %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    tournament_id,
+                    round_number,
+                    f"Winner of match {index + 1}",
+                    f"Winner of match {index + 2}",
+                    _knockout_round_label(round_number, round_count),
+                ),
+            ).fetchone()
+            next_round.append(row["id"])
+            conn.execute(
+                """
+                UPDATE tournament_fixtures
+                SET next_match_id = %s, next_match_slot = 'HOME'
+                WHERE id = %s
+                """,
+                (row["id"], home_match_id),
+            )
+            conn.execute(
+                """
+                UPDATE tournament_fixtures
+                SET next_match_id = %s, next_match_slot = 'AWAY'
+                WHERE id = %s
+                """,
+                (row["id"], away_match_id),
+            )
+        all_fixture_ids.extend(next_round)
+        rounds.append(next_round)
+        previous_round = next_round
+
+    for index, team in enumerate(byes):
+        next_match_id = conn.execute(
+            "SELECT next_match_id, next_match_slot FROM tournament_fixtures WHERE id = %s",
+            (round_one[index],),
+        ).fetchone()
+        if next_match_id["next_match_id"]:
+            column = "home_team_id" if next_match_id["next_match_slot"] == "HOME" else "away_team_id"
+            placeholder = "home_placeholder" if next_match_id["next_match_slot"] == "HOME" else "away_placeholder"
+            conn.execute(
+                f"""
+                UPDATE tournament_fixtures
+                SET {column} = %s, {placeholder} = NULL
+                WHERE id = %s
+                """,
+                (team["id"], next_match_id["next_match_id"]),
+            )
+
+    if len(qualifiers) >= 4:
+        semifinal_matches = rounds[-2]
+        bronze = conn.execute(
+            """
+            INSERT INTO tournament_fixtures (
+                tournament_id, stage, round_number, home_placeholder, away_placeholder,
+                match_label
+            )
+            VALUES (%s, 'THIRD_PLACE', %s, 'Loser of Semi-Final 1',
+                    'Loser of Semi-Final 2', 'Third Place Playoff')
+            RETURNING id
+            """,
+            (tournament_id, round_count - 1),
+        ).fetchone()
+        for index, fixture_id in enumerate(semifinal_matches):
+            conn.execute(
+                """
+                UPDATE tournament_fixtures
+                SET loser_next_match_id = %s, loser_next_match_slot = %s
+                WHERE id = %s
+                """,
+                (bronze["id"], "HOME" if index == 0 else "AWAY", fixture_id),
+            )
+        all_fixture_ids.append(bronze["id"])
+    return len(all_fixture_ids)
+
+
+def _create_group_knockout_if_ready(conn, tournament_id: UUID, rule: str) -> int:
+    pending = conn.execute(
+        """
+        SELECT COUNT(*) AS pending_count FROM tournament_fixtures
+        WHERE tournament_id = %s AND stage = 'GROUP' AND status <> 'COMPLETED'
+        """,
+        (tournament_id,),
+    ).fetchone()["pending_count"]
+    bracket_exists = conn.execute(
+        """
+        SELECT 1 FROM tournament_fixtures
+        WHERE tournament_id = %s AND stage = 'KNOCKOUT' LIMIT 1
+        """,
+        (tournament_id,),
+    ).fetchone()
+    if pending or bracket_exists:
+        return 0
+
+    teams = conn.execute(
+        """
+        SELECT tt.id, tt.group_name,
+               COALESCE(s.name, tt.manual_team_name) AS team_name
+        FROM tournament_teams tt
+        LEFT JOIN squads s ON s.id = tt.squad_id
+        WHERE tt.tournament_id = %s AND tt.status = 'APPROVED'
+        ORDER BY tt.group_name, tt.created_at, tt.id
+        """,
+        (tournament_id,),
+    ).fetchall()
+    results = conn.execute(
+        """
+        SELECT home_team_id, away_team_id, home_score, away_score
+        FROM tournament_fixtures
+        WHERE tournament_id = %s AND stage = 'GROUP' AND status = 'COMPLETED'
+        """,
+        (tournament_id,),
+    ).fetchall()
+    qualifiers = _rank_group_qualifiers(list(teams), list(results), rule)
+    if len(qualifiers) < 2:
+        return 0
+    return _create_knockout_bracket(conn, tournament_id, qualifiers)
 
 
 class TournamentJoinInput(BaseModel):
@@ -117,6 +458,7 @@ class FixtureUpdateInput(BaseModel):
     group_name: str | None = Field(default=None, alias="groupName", max_length=40)
     kickoff_at: datetime | None = Field(default=None, alias="kickoffAt")
     venue: str | None = Field(default=None, max_length=160)
+    status: Literal["SCHEDULED", "LIVE"] | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -715,6 +1057,29 @@ def add_tournament_team_manually(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_tournament_organiser(conn, tournament_id, coach["user_id"])
+            conn.execute("SELECT id FROM tournaments WHERE id = %s FOR UPDATE", (tournament_id,))
+            has_fixtures = conn.execute(
+                "SELECT 1 FROM tournament_fixtures WHERE tournament_id = %s LIMIT 1",
+                (tournament_id,),
+            ).fetchone()
+            if has_fixtures:
+                completed = conn.execute(
+                    """
+                    SELECT 1 FROM tournament_fixtures
+                    WHERE tournament_id = %s AND (is_locked OR status = 'COMPLETED')
+                    LIMIT 1
+                    """,
+                    (tournament_id,),
+                ).fetchone()
+                if completed:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Teams cannot be added after a match is completed",
+                    )
+                conn.execute(
+                    "DELETE FROM tournament_fixtures WHERE tournament_id = %s",
+                    (tournament_id,),
+                )
 
             squad_id = None
             team_name = payload.manual_team_name.strip() if payload.manual_team_name else None
@@ -787,6 +1152,38 @@ def decide_tournament_team(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_tournament_organiser(conn, tournament_id, coach["user_id"])
+            conn.execute("SELECT id FROM tournaments WHERE id = %s FOR UPDATE", (tournament_id,))
+            existing = conn.execute(
+                """
+                SELECT status, group_name FROM tournament_teams
+                WHERE id = %s AND tournament_id = %s
+                """,
+                (team_id, tournament_id),
+            ).fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Tournament team not found")
+            group_changed = (
+                payload.group_name is not None
+                and payload.group_name != existing["group_name"]
+            )
+            if payload.status != existing["status"] or group_changed:
+                completed = conn.execute(
+                    """
+                    SELECT 1 FROM tournament_fixtures
+                    WHERE tournament_id = %s AND (is_locked OR status = 'COMPLETED')
+                    LIMIT 1
+                    """,
+                    (tournament_id,),
+                ).fetchone()
+                if completed:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Teams and groups cannot change after a match is completed",
+                    )
+                conn.execute(
+                    "DELETE FROM tournament_fixtures WHERE tournament_id = %s",
+                    (tournament_id,),
+                )
             row = conn.execute(
                 """
                 UPDATE tournament_teams
@@ -806,6 +1203,55 @@ def decide_tournament_team(
         raise _http_database_error(error) from error
 
 
+@router.delete("/tournaments/{tournament_id}/teams/{team_id}")
+def remove_tournament_team(
+    tournament_id: UUID,
+    team_id: UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    pool: Annotated[ConnectionPool, Depends(get_pool)],
+) -> dict:
+    try:
+        with transaction(pool) as conn:
+            coach = _coach_identity(conn, current_user.clerk_user_id)
+            _require_tournament_organiser(conn, tournament_id, coach["user_id"])
+            conn.execute("SELECT id FROM tournaments WHERE id = %s FOR UPDATE", (tournament_id,))
+            team = conn.execute(
+                """
+                SELECT id FROM tournament_teams
+                WHERE id = %s AND tournament_id = %s
+                """,
+                (team_id, tournament_id),
+            ).fetchone()
+            if not team:
+                raise HTTPException(status_code=404, detail="Tournament team not found")
+            completed = conn.execute(
+                """
+                SELECT 1 FROM tournament_fixtures
+                WHERE tournament_id = %s AND (is_locked OR status = 'COMPLETED')
+                LIMIT 1
+                """,
+                (tournament_id,),
+            ).fetchone()
+            if completed:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A team cannot be removed after a match is completed",
+                )
+            conn.execute(
+                "DELETE FROM tournament_fixtures WHERE tournament_id = %s",
+                (tournament_id,),
+            )
+            conn.execute(
+                "DELETE FROM tournament_teams WHERE id = %s AND tournament_id = %s",
+                (team_id, tournament_id),
+            )
+            return {"status": "removed", "teamId": team_id}
+    except HTTPException:
+        raise
+    except (PoolTimeout, psycopg.Error) as error:
+        raise _http_database_error(error) from error
+
+
 @router.post("/tournaments/{tournament_id}/fixtures/generate", status_code=status.HTTP_201_CREATED)
 def generate_tournament_fixtures(
     tournament_id: UUID,
@@ -816,83 +1262,123 @@ def generate_tournament_fixtures(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             t = _require_tournament_organiser(conn, tournament_id, coach["user_id"])
+            conn.execute("SELECT id FROM tournaments WHERE id = %s FOR UPDATE", (tournament_id,))
             teams = conn.execute(
                 """
-                SELECT id, group_name
-                FROM tournament_teams
-                WHERE tournament_id = %s AND status = 'APPROVED'
-                ORDER BY created_at ASC
+                SELECT tt.id, tt.group_name,
+                       COALESCE(s.name, tt.manual_team_name) AS team_name
+                FROM tournament_teams tt
+                LEFT JOIN squads s ON s.id = tt.squad_id
+                WHERE tt.tournament_id = %s AND tt.status = 'APPROVED'
+                ORDER BY tt.created_at ASC, tt.id
                 """,
                 (tournament_id,),
             ).fetchall()
             if len(teams) < 2:
                 raise HTTPException(status_code=422, detail="At least 2 approved teams are required")
 
-            # Clear only unplayed scheduled fixtures before regenerating
+            locked = conn.execute(
+                """
+                SELECT 1 FROM tournament_fixtures
+                WHERE tournament_id = %s AND (is_locked OR status = 'COMPLETED')
+                LIMIT 1
+                """,
+                (tournament_id,),
+            ).fetchone()
+            if locked:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Fixtures cannot be regenerated after a match has been locked",
+                )
             conn.execute(
-                "DELETE FROM tournament_fixtures WHERE tournament_id = %s AND status = 'SCHEDULED'",
+                "DELETE FROM tournament_fixtures WHERE tournament_id = %s",
                 (tournament_id,),
             )
 
-            fmt = t["format"]
             created = []
+            if t["format"] == "Knockout":
+                created_count = _create_knockout_bracket(conn, tournament_id, list(teams))
+                rows = conn.execute(
+                    """
+                    SELECT id, stage, group_name, round_number, home_team_id, away_team_id,
+                           home_placeholder, away_placeholder, match_label, status
+                    FROM tournament_fixtures
+                    WHERE tournament_id = %s
+                    ORDER BY round_number, created_at, id
+                    """,
+                    (tournament_id,),
+                ).fetchall()
+                return {"generatedCount": created_count, "fixtures": [_camelize(row) for row in rows]}
 
-            if fmt == "Knockout":
-                shuffled = list(teams)
-                secrets.SystemRandom().shuffle(shuffled)
-                for idx in range(0, len(shuffled) - 1, 2):
-                    f = conn.execute(
-                        """
-                        INSERT INTO tournament_fixtures (
-                            tournament_id, stage, round_number, home_team_id, away_team_id
-                        )
-                        VALUES (%s, 'KNOCKOUT', 1, %s, %s)
-                        RETURNING id, stage, group_name, round_number, home_team_id, away_team_id, status
-                        """,
-                        (tournament_id, shuffled[idx]["id"], shuffled[idx + 1]["id"]),
-                    ).fetchone()
-                    created.append(_camelize(f))
-
-            elif fmt == "Groups + Knockout":
-                # Auto-split into groups of 4 (minimum 2 groups if >= 4 teams)
-                num_groups = max(1, math.ceil(len(teams) / 4))
-                group_labels = [f"Group {chr(65 + i)}" for i in range(num_groups)]
-                groups: dict[str, list[UUID]] = {g: [] for g in group_labels}
-                for idx, tm in enumerate(teams):
-                    g_name = tm["group_name"] if tm["group_name"] in groups else group_labels[idx % num_groups]
-                    groups[g_name].append(tm["id"])
+            if t["format"] == "Groups + Knockout":
+                group_count = max(2, math.ceil(len(teams) / 4))
+                group_names = sorted({team["group_name"] for team in teams if team["group_name"]})
+                group_count = max(group_count, len(group_names))
+                for index in range(group_count):
+                    if len(group_names) >= group_count:
+                        break
+                    if _group_label(index) not in group_names:
+                        group_names.append(_group_label(index))
+                groups: dict[str, list[UUID]] = {name: [] for name in group_names}
+                for team in teams:
+                    group_name = team["group_name"]
+                    if group_name not in groups:
+                        group_name = min(groups, key=lambda name: (len(groups[name]), name))
+                    groups[group_name].append(team["id"])
                     conn.execute(
                         "UPDATE tournament_teams SET group_name = %s WHERE id = %s",
-                        (g_name, tm["id"]),
+                        (group_name, team["id"]),
                     )
-                for g_name, member_ids in groups.items():
-                    for round_idx, (home_id, away_id) in enumerate(itertools.combinations(member_ids, 2), start=1):
-                        f = conn.execute(
+                stage = "GROUP"
+                match_label = "Group Stage"
+            else:
+                groups = {"": [team["id"] for team in teams]}
+                stage = "LEAGUE"
+                match_label = "League"
+
+            for group_name, team_ids in groups.items():
+                for round_number, matchups in enumerate(_round_robin_rounds(team_ids), start=1):
+                    for home_id, away_id in matchups:
+                        fixture = conn.execute(
                             """
                             INSERT INTO tournament_fixtures (
-                                tournament_id, stage, group_name, round_number, home_team_id, away_team_id
+                                tournament_id, stage, group_name, round_number,
+                                home_team_id, away_team_id, match_label
                             )
-                            VALUES (%s, 'GROUP', %s, %s, %s, %s)
-                            RETURNING id, stage, group_name, round_number, home_team_id, away_team_id, status
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            RETURNING id, stage, group_name, round_number,
+                                      home_team_id, away_team_id, match_label, status
                             """,
-                            (tournament_id, g_name, round_idx, home_id, away_id),
+                            (
+                                tournament_id,
+                                stage,
+                                group_name or None,
+                                round_number,
+                                home_id,
+                                away_id,
+                                match_label,
+                            ),
                         ).fetchone()
-                        created.append(_camelize(f))
-            else:
-                # League (single round-robin)
-                ids = [tm["id"] for tm in teams]
-                for round_idx, (home_id, away_id) in enumerate(itertools.combinations(ids, 2), start=1):
-                    f = conn.execute(
-                        """
-                        INSERT INTO tournament_fixtures (
-                            tournament_id, stage, round_number, home_team_id, away_team_id
-                        )
-                        VALUES (%s, 'LEAGUE', %s, %s, %s)
-                        RETURNING id, stage, group_name, round_number, home_team_id, away_team_id, status
-                        """,
-                        (tournament_id, round_idx, home_id, away_id),
-                    ).fetchone()
-                    created.append(_camelize(f))
+                        created.append(_camelize(fixture))
+
+            if stage == "GROUP":
+                created_count = _create_group_knockout_if_ready(
+                    conn, tournament_id, t["knockout_rule"]
+                )
+                if created_count:
+                    created.extend(
+                        _camelize(row)
+                        for row in conn.execute(
+                            """
+                            SELECT id, stage, group_name, round_number, home_team_id, away_team_id,
+                                   home_placeholder, away_placeholder, match_label, status
+                            FROM tournament_fixtures
+                            WHERE tournament_id = %s AND stage = 'KNOCKOUT'
+                            ORDER BY round_number, created_at, id
+                            """,
+                            (tournament_id,),
+                        ).fetchall()
+                    )
 
             return {"generatedCount": len(created), "fixtures": created}
     except HTTPException:
@@ -913,16 +1399,26 @@ def list_tournament_fixtures(
             rows = conn.execute(
                 """
                 SELECT f.id, f.tournament_id, f.stage, f.group_name, f.round_number,
-                       f.home_team_id, COALESCE(hs.name, ht.manual_team_name) AS home_team_name,
-                       f.away_team_id, COALESCE(aws.name, at.manual_team_name) AS away_team_name,
-                       f.kickoff_at, f.venue, f.home_score, f.away_score, f.status
+                       f.match_label,
+                       f.home_team_id,
+                       COALESCE(hs.name, ht.manual_team_name, f.home_placeholder, 'TBD') AS home_team_name,
+                       f.away_team_id,
+                       COALESCE(aws.name, at.manual_team_name, f.away_placeholder, 'TBD') AS away_team_name,
+                       f.home_placeholder, f.away_placeholder, f.kickoff_at, f.venue,
+                       f.home_score, f.away_score, f.home_penalties, f.away_penalties,
+                       f.winner_team_id, f.is_locked, f.extra_time, f.motm_user_id, f.status
                 FROM tournament_fixtures f
-                JOIN tournament_teams ht ON ht.id = f.home_team_id
+                LEFT JOIN tournament_teams ht ON ht.id = f.home_team_id
                 LEFT JOIN squads hs ON hs.id = ht.squad_id
-                JOIN tournament_teams at ON at.id = f.away_team_id
+                LEFT JOIN tournament_teams at ON at.id = f.away_team_id
                 LEFT JOIN squads aws ON aws.id = at.squad_id
                 WHERE f.tournament_id = %s
-                ORDER BY f.stage, f.group_name NULLS LAST, f.round_number ASC, f.kickoff_at ASC NULLS LAST
+                ORDER BY CASE f.stage
+                           WHEN 'GROUP' THEN 0 WHEN 'LEAGUE' THEN 0
+                           WHEN 'KNOCKOUT' THEN 1 ELSE 2
+                         END,
+                         f.group_name NULLS LAST, f.round_number ASC,
+                         f.kickoff_at ASC NULLS LAST
                 """,
                 (tournament_id,),
             ).fetchall()
@@ -946,6 +1442,18 @@ def update_tournament_fixture(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_tournament_organiser(conn, tournament_id, coach["user_id"])
+            conn.execute("SELECT id FROM tournaments WHERE id = %s FOR UPDATE", (tournament_id,))
+            fixture = conn.execute(
+                """
+                SELECT is_locked FROM tournament_fixtures
+                WHERE id = %s AND tournament_id = %s
+                """,
+                (fixture_id, tournament_id),
+            ).fetchone()
+            if not fixture:
+                raise HTTPException(status_code=404, detail="Fixture not found")
+            if fixture["is_locked"]:
+                raise HTTPException(status_code=409, detail="Locked fixtures cannot be changed")
             row = conn.execute(
                 """
                 UPDATE tournament_fixtures
@@ -953,7 +1461,8 @@ def update_tournament_fixture(
                     away_team_id = COALESCE(%s, away_team_id),
                     group_name = COALESCE(%s, group_name),
                     kickoff_at = COALESCE(%s, kickoff_at),
-                    venue = COALESCE(%s, venue)
+                    venue = COALESCE(%s, venue),
+                    status = COALESCE(%s, status)
                 WHERE id = %s AND tournament_id = %s
                 RETURNING id, stage, group_name, round_number, home_team_id, away_team_id,
                           kickoff_at, venue, status
@@ -964,6 +1473,7 @@ def update_tournament_fixture(
                     payload.group_name,
                     payload.kickoff_at,
                     payload.venue,
+                    payload.status,
                     fixture_id,
                     tournament_id,
                 ),
@@ -989,29 +1499,116 @@ def record_fixture_result(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_tournament_organiser(conn, tournament_id, coach["user_id"])
+            conn.execute("SELECT id FROM tournaments WHERE id = %s FOR UPDATE", (tournament_id,))
             row = conn.execute(
                 """
-                UPDATE tournament_fixtures
-                SET home_score = %s, away_score = %s, status = 'COMPLETED'
+                SELECT * FROM tournament_fixtures
                 WHERE id = %s AND tournament_id = %s
-                RETURNING id, home_team_id, away_team_id, home_score, away_score, status
+                FOR UPDATE
                 """,
-                (payload.home_score, payload.away_score, fixture_id, tournament_id),
+                (fixture_id, tournament_id),
             ).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Fixture not found")
+            if row["is_locked"]:
+                raise HTTPException(status_code=409, detail="This match score is locked and cannot be modified")
+            if row["home_team_id"] is None or row["away_team_id"] is None:
+                raise HTTPException(status_code=409, detail="Both teams must be determined before recording a result")
+            winner_id = None
+            is_knockout = row["stage"] in ("KNOCKOUT", "THIRD_PLACE")
+            if is_knockout:
+                winner_id = _knockout_winner(
+                    row["home_team_id"],
+                    row["away_team_id"],
+                    payload.home_score,
+                    payload.away_score,
+                    payload.home_penalties,
+                    payload.away_penalties,
+                )
+            elif (payload.home_penalties is None) != (payload.away_penalties is None):
+                raise HTTPException(status_code=422, detail="Enter penalty scores for both teams")
+            elif payload.home_penalties is not None:
+                raise HTTPException(status_code=422, detail="Penalty scores are only valid for knockout matches")
 
-            if payload.events:
-                conn.execute("DELETE FROM tournament_match_events WHERE fixture_id = %s", (fixture_id,))
-                for ev in payload.events:
-                    conn.execute(
-                        """
-                        INSERT INTO tournament_match_events (fixture_id, player_user_id, event_type, minute)
-                        VALUES (%s, %s, %s, %s)
-                        """,
-                        (fixture_id, ev.player_user_id, ev.event_type, ev.minute),
+            updated = conn.execute(
+                """
+                UPDATE tournament_fixtures
+                SET home_score = %s, away_score = %s, home_penalties = %s, away_penalties = %s,
+                    winner_team_id = %s, extra_time = %s, motm_user_id = %s,
+                    status = 'COMPLETED', is_locked = TRUE
+                WHERE id = %s
+                RETURNING id, home_team_id, away_team_id, home_score, away_score,
+                          home_penalties, away_penalties, winner_team_id, is_locked, status
+                """,
+                (
+                    payload.home_score,
+                    payload.away_score,
+                    payload.home_penalties,
+                    payload.away_penalties,
+                    winner_id,
+                    payload.extra_time,
+                    payload.motm_user_id,
+                    fixture_id,
+                ),
+            ).fetchone()
+
+            conn.execute("DELETE FROM tournament_match_events WHERE fixture_id = %s", (fixture_id,))
+            for event in payload.events:
+                if event.team_id and event.team_id not in (row["home_team_id"], row["away_team_id"]):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Match events must belong to one of the fixture teams",
                     )
-            return _camelize(row)
+                conn.execute(
+                    """
+                    INSERT INTO tournament_match_events (
+                        fixture_id, player_user_id, event_type, minute, team_id
+                    )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (fixture_id, event.player_user_id, event.event_type, event.minute, event.team_id),
+                )
+
+            progressions = []
+            if winner_id and row["next_match_id"]:
+                progressions.append((winner_id, row["next_match_id"], row["next_match_slot"], "winner"))
+            if is_knockout and row["loser_next_match_id"]:
+                loser_id = (
+                    row["away_team_id"] if winner_id == row["home_team_id"] else row["home_team_id"]
+                )
+                progressions.append((
+                    loser_id,
+                    row["loser_next_match_id"],
+                    row["loser_next_match_slot"],
+                    "loser",
+                ))
+            for team_id, next_match_id, slot, side in progressions:
+                team_column = "home_team_id" if slot == "HOME" else "away_team_id"
+                placeholder_column = "home_placeholder" if slot == "HOME" else "away_placeholder"
+                advanced = conn.execute(
+                    f"""
+                    UPDATE tournament_fixtures
+                    SET {team_column} = %s, {placeholder_column} = NULL
+                    WHERE id = %s AND {team_column} IS NULL
+                    RETURNING id
+                    """,
+                    (team_id, next_match_id),
+                ).fetchone()
+                if not advanced:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"The {side}'s next-stage slot is already occupied",
+                    )
+
+            tournament = conn.execute(
+                "SELECT format, knockout_rule FROM tournaments WHERE id = %s",
+                (tournament_id,),
+            ).fetchone()
+            if row["stage"] == "GROUP" and tournament["format"] == "Groups + Knockout":
+                _create_group_knockout_if_ready(
+                    conn, tournament_id, tournament["knockout_rule"]
+                )
+            return _camelize(updated)
     except HTTPException:
         raise
     except (PoolTimeout, psycopg.Error) as error:
@@ -1035,14 +1632,16 @@ def get_tournament_standings(
                            CASE WHEN home_score = away_score THEN 1 ELSE 0 END AS d,
                            CASE WHEN home_score < away_score THEN 1 ELSE 0 END AS l
                     FROM tournament_fixtures
-                    WHERE tournament_id = %s AND status = 'COMPLETED'
+                    WHERE tournament_id = %s AND stage IN ('GROUP', 'LEAGUE')
+                      AND status = 'COMPLETED' AND home_score IS NOT NULL AND away_score IS NOT NULL
                     UNION ALL
                     SELECT away_team_id AS team_id, away_score AS gf, home_score AS ga,
                            CASE WHEN away_score > home_score THEN 1 ELSE 0 END AS w,
                            CASE WHEN away_score = home_score THEN 1 ELSE 0 END AS d,
                            CASE WHEN away_score < home_score THEN 1 ELSE 0 END AS l
                     FROM tournament_fixtures
-                    WHERE tournament_id = %s AND status = 'COMPLETED'
+                    WHERE tournament_id = %s AND stage IN ('GROUP', 'LEAGUE')
+                      AND status = 'COMPLETED' AND home_score IS NOT NULL AND away_score IS NOT NULL
                 )
                 SELECT tt.id AS team_id,
                        COALESCE(s.name, tt.manual_team_name) AS team_name,

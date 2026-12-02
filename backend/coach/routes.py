@@ -210,9 +210,9 @@ async def create_tournament(
                 INSERT INTO tournaments (
                     organiser_coach_id, name, description, banner_key, location,
                     start_date, end_date, registration_deadline, age_category,
-                    max_teams, format, organiser_contact, status
+                    max_teams, format, knockout_rule, organiser_contact, status
                 )
-                VALUES (%s, %s, %s, NULL, %s, %s, %s, %s, %s, %s, %s, %s, 'draft')
+                VALUES (%s, %s, %s, NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'draft')
                 RETURNING *
                 """,
                 (
@@ -226,6 +226,7 @@ async def create_tournament(
                     payload.age_category.value,
                     payload.max_teams,
                     payload.format.value,
+                    payload.knockout_rule.value,
                     payload.organiser_contact,
                 ),
             ).fetchone()
@@ -314,6 +315,7 @@ async def update_tournament(
         "age_category": "age_category",
         "max_teams": "max_teams",
         "format": "format",
+        "knockout_rule": "knockout_rule",
         "organiser_contact": "organiser_contact",
     }
 

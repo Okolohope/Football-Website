@@ -267,6 +267,7 @@ class FakeTournamentDatabase:
                 age_category,
                 max_teams,
                 tournament_format,
+                knockout_rule,
                 organiser_contact,
             ) = params
             row = {
@@ -282,6 +283,7 @@ class FakeTournamentDatabase:
                 "age_category": age_category,
                 "max_teams": max_teams,
                 "format": tournament_format,
+                "knockout_rule": knockout_rule,
                 "organiser_contact": organiser_contact,
                 "status": "draft",
                 "created_at": now,
@@ -414,6 +416,7 @@ def _tournament_payload(**overrides: object) -> dict:
         "ageCategory": "U13",
         "maxTeams": 16,
         "format": "League",
+        "knockoutRule": "TOP_TWO",
         "organizerContact": "organiser@example.test",
     }
     return {**payload, **overrides}
@@ -428,6 +431,7 @@ def test_tournament_create_list_and_retrieve_are_persistent_and_owner_scoped(
     assert created.status_code == 201
     created_body = created.json()
     assert created_body["status"] == "draft"
+    assert created_body["knockoutRule"] == "TOP_TWO"
     assert created_body["organizerContact"] == "organiser@example.test"
     assert "organiserCoachId" not in created_body
 
@@ -649,13 +653,19 @@ def test_tournament_patch_edits_draft_and_trims_optional_text(
 
     updated = client.patch(
         f"/api/coaches/tournaments/{created.json()['id']}",
-        json={"name": "  Updated Cup  ", "description": "  ", "maxTeams": 24},
+        json={
+            "name": "  Updated Cup  ",
+            "description": "  ",
+            "maxTeams": 24,
+            "knockoutRule": "TOP_TWO_PLUS_THIRDS",
+        },
     )
 
     assert updated.status_code == 200
     assert updated.json()["name"] == "Updated Cup"
     assert updated.json()["description"] is None
     assert updated.json()["maxTeams"] == 24
+    assert updated.json()["knockoutRule"] == "TOP_TWO_PLUS_THIRDS"
     assert updated.json()["publishedAt"] is None
 
 
