@@ -1,61 +1,39 @@
 
 
-import icon4 from "../assets/4.svg"
-import icon5 from "../assets/5.svg"
-import icon6 from "../assets/6.svg"
-import icon7 from "../assets/7.svg"
+import icon4 from "../assets/4.svg";
+import icon5 from "../assets/5.svg";
+import icon6 from "../assets/6.svg";
+import icon7 from "../assets/7.svg";
 
-function Feautures(){
-  return(
-    <section id="features" className="bg-gray-200 px-4 sm:px-6 py-12 sm:py-16 md:py-24">
-       <div className="mx-auto mahttp://localhost:5173/x-w-6xl text-center">
-        <h2 className="text-2xl sm:text-3xl md:text-4xl font-bold">Everything You Need in One Place</h2>
-        <p className="mx-auto mt-4 max-w-2xl text-sm sm:text-base md:text-lg text-gray-600">
-          From building your profile to finding your next opportunity,ELEVN gives you the tools to grow.
+function Features() {
+  return (
+    <section id="features" className="bg-gray-100 px-5 py-14 text-gray-900 sm:px-8 sm:py-20">
+      <div className="mx-auto max-w-6xl text-center">
+        <p className="text-xs font-bold uppercase tracking-widest text-green-600">Built for the Entire Ecosystem</p>
+        <h2 className="mt-2 text-2xl font-extrabold tracking-tight text-gray-900 sm:text-4xl">Everything You Need in One Place</h2>
+        <p className="mx-auto mt-4 max-w-2xl text-sm text-gray-600 sm:text-base">
+          From building verified player records to running live competitions, Elven gives players, coaches, and scouts the tools to grow.
         </p>
-          <div className="mt-8 sm:mt-12 grid grid-cols-2 md:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-6">
-            <div className="rounded-2xl bg-green-400 p-8">
 
-              <div>
-                <img src={icon4} alt="" className="mx-auto block h-14 w-14 rounded-xl object-contain sm:h-16 sm:w-16 md:h-20 md:w-20" />
+        <div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-4">
+          {[
+            [icon4, "Verified Player Profiles", "Build a digital football passport with verified appearances, goals, assists, and matchday cards."],
+            [icon5, "Academy & Squad Management", "Organize age-grade squads, track attendance, build 2D lineups, and back up your coaching record."],
+            [icon6, "Discover Real Talent", "Scouts and clubs filter U13–U17 players by position, age bracket, and verified match stats."],
+            [icon7, "Live Tournaments & Cups", "Automate group fixtures, live standings, and shareable matchday graphics for players, teams, and sponsors."],
+          ].map(([icon, title, description]) => (
+            <div key={title} className="group rounded-2xl border border-gray-200 bg-white p-6 text-left shadow-xs transition duration-300 hover:-translate-y-1.5 hover:border-green-500 hover:shadow-xl">
+              <div className="flex h-14 w-14 items-center justify-center rounded-xl bg-green-50 transition duration-300 group-hover:bg-green-600">
+                <img src={icon} alt={title} className="h-8 w-8 object-contain" />
               </div>
-              
-              <h3 className="text-base sm:text-lg md:text-xl font-bold">Player Profiles</h3>
-              <p className="mx-auto mt-4 max-w-2xl text-sm sm:text-base md:text-lg text-gray-600">
-              Showcase your skills,stats,and achievements to get noticed.
-              </p>
+              <h3 className="mt-5 text-lg font-bold text-gray-900">{title}</h3>
+              <p className="mt-2 text-sm leading-relaxed text-gray-600">{description}</p>
             </div>
-
-            <div className="rounded-2xl bg-green-400 p-8"> 
-              <div>
-                <img src={icon5} alt="" className="mx-auto block h-14 w-14 rounded-xl object-contain sm:h-16 sm:w-16 md:h-20 md:w-20" />
-              </div>
-              <h3 className="text-base sm:text-lg md:text-xl font-bold">Team Management</h3>
-              <p className="mx-auto mt-4 max-w-2xl text-sm sm:text-base md:text-lg text-gray-600">
-              Create and manage your team, add players, and track progress.
-              </p>
-            </div>
-
-            <div className="rounded-2xl bg-green-400 p-8">
-              <div>
-                <img src={icon6} alt="" className="mx-auto block h-14 w-14 rounded-xl object-contain sm:h-16 sm:w-16 md:h-20 md:w-20" />
-              </div>
-              
-              <h3 className="text-base sm:text-lg md:text-xl font-bold">Discover Talent</h3>
-              <p className="mx-auto mt-4 max-w-2xl text-sm sm:text-base md:text-lg text-gray-600">Find players and teams that match your goals and needs</p>
-            </div>
-
-            <div className="rounded-2xl bg-green-400 p-8">
-              <div>
-                <img src={icon7} alt="" className="mx-auto block h-14 w-14 rounded-xl object-contain sm:h-16 sm:w-16 md:h-20 md:w-20" />
-              </div>
-              <h3 className="text-base sm:text-lg md:text-xl font-bold">Opportunities</h3>
-              <p className="mx-auto mt-4 max-w-2xl text-sm sm:text-base md:text-lg text-gray-600">Find matches, join tournaments,attend trials, and connect with scouts.</p>
-            </div>
-          </div>
+          ))}
         </div>
-      </section>
-  )
+      </div>
+    </section>
+  );
 }
 
-export default Feautures
+export default Features;
