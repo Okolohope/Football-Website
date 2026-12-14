@@ -128,6 +128,12 @@ qualification rules, locked results, penalty shootouts, and knockout progression
 Apply `../migrations/013_tournament_stage_management.sql` after 012 for stage
 labels and automatic third-place playoff slots.
 
+Apply `../migrations/015_squad_archiving.sql` after
+`../migrations/014_coach_creation_idempotency.sql` to add reversible squad
+archive state. The migration is additive; it leaves existing squads active and
+does not modify squad history. Apply it through the database change process
+before deploying the archive and restore API routes.
+
 The `/api/coach` routes provide coach onboarding, assistant-coach invitations,
 squad creation and listing, registered-player search and invitations, roster
 and captain management, and player-stat updates. A coach creates an actual

@@ -20,8 +20,12 @@ async function apiFetch(base, path, getToken, options = {}) {
 
 export const coachApi = {
   get: (path, getToken) => apiFetch(COACH_BASE, path, getToken),
-  post: (path, body, getToken) =>
-    apiFetch(COACH_BASE, path, getToken, { method: "POST", body: JSON.stringify(body) }),
+  post: (path, body, getToken, headers) =>
+    apiFetch(COACH_BASE, path, getToken, {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers,
+    }),
   put: (path, body, getToken) =>
     apiFetch(COACH_BASE, path, getToken, { method: "PUT", body: JSON.stringify(body) }),
   patch: (path, body, getToken) =>

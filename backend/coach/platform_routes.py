@@ -1,15 +1,16 @@
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import logging
 import secrets
 from datetime import datetime
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from psycopg.errors import UniqueViolation
 from psycopg_pool import ConnectionPool, PoolTimeout
 from starlette.concurrency import run_in_threadpool
@@ -46,6 +47,22 @@ def _http_database_error(error: Exception) -> HTTPException:
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Coach data is temporarily unavailable.",
     )
+
+
+def _idempotency_fingerprint(operation: str, payload: dict, secret: str) -> str:
+    key = hmac.new(
+        secret.encode("utf-8"),
+        b"ELEVN coach idempotency fingerprint v1",
+        hashlib.sha256,
+    ).digest()
+    canonical_payload = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    message = f"{operation}\0{canonical_payload}".encode("utf-8")
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
 
 
 def _decode_cursor(cursor: str | None) -> tuple[datetime, UUID] | None:
@@ -183,6 +200,289 @@ def _require_squad_staff(connection, squad_id: UUID, coach_user_id: UUID) -> dic
     return row
 
 
+def _require_squad_active(connection, squad_id: UUID) -> None:
+    row = connection.execute(
+        """
+        SELECT archived_at
+        FROM squads
+        WHERE id = %s
+        FOR SHARE
+        """,
+        (squad_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Squad not found",
+        )
+    if row["archived_at"] is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Archived squads cannot be modified",
+        )
+
+
+def _owned_head_coach_squad(
+    connection,
+    squad_id: UUID,
+    coach_user_id: UUID,
+    *,
+    for_update: bool = False,
+) -> dict:
+    lock_clause = "FOR UPDATE OF s, sf" if for_update else ""
+    squad = connection.execute(
+        f"""
+        SELECT s.id, s.name, s.archived_at, s.archived_by
+        FROM squads s
+        JOIN squad_staff sf
+          ON sf.squad_id = s.id
+         AND sf.coach_user_id = %s
+         AND sf.role = 'HEAD_COACH'
+         AND sf.status = 'ACTIVE'
+        WHERE s.id = %s AND s.head_coach_id = %s
+        {lock_clause}
+        """,
+        (coach_user_id, squad_id, coach_user_id),
+    ).fetchone()
+    if squad:
+        return squad
+
+    exists = connection.execute(
+        "SELECT id FROM squads WHERE id = %s",
+        (squad_id,),
+    ).fetchone()
+    if not exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Squad not found",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only the active head coach for this squad can archive or restore it",
+    )
+
+
+def _transition_squad_archive(
+    connection,
+    squad_id: UUID,
+    coach_user_id: UUID,
+    archived: bool,
+) -> dict:
+    squad = _owned_head_coach_squad(
+        connection, squad_id, coach_user_id, for_update=True
+    )
+
+    already_in_requested_state = (
+        squad["archived_at"] is not None
+        if archived
+        else squad["archived_at"] is None
+    )
+    if already_in_requested_state:
+        updated = squad
+    elif archived:
+        updated = connection.execute(
+            """
+            UPDATE squads
+            SET archived_at = NOW(), archived_by = %s
+            WHERE id = %s
+            RETURNING id, archived_at, archived_by
+            """,
+            (coach_user_id, squad_id),
+        ).fetchone()
+    else:
+        updated = connection.execute(
+            """
+            UPDATE squads
+            SET archived_at = NULL, archived_by = NULL
+            WHERE id = %s
+            RETURNING id, archived_at, archived_by
+            """,
+            (squad_id,),
+        ).fetchone()
+
+    return {
+        "id": str(updated["id"]),
+        "status": "archived" if archived else "active",
+        "archivedAt": updated["archived_at"],
+        "archivedBy": str(updated["archived_by"]) if updated["archived_by"] else None,
+        "alreadyInRequestedState": already_in_requested_state,
+    }
+
+
+def _squad_deletion_preview_counts(connection, squad_id: UUID) -> dict:
+    row = connection.execute(
+        """
+        WITH target AS (
+          SELECT %s::uuid AS id
+        ),
+        squad_tournament_teams AS (
+          SELECT tt.id, tt.tournament_id
+          FROM tournament_teams tt
+          WHERE tt.squad_id = (SELECT id FROM target)
+        ),
+        related_tournament_fixtures AS (
+          SELECT DISTINCT tf.id
+          FROM tournament_fixtures tf
+          WHERE tf.home_team_id IN (
+                  SELECT id FROM squad_tournament_teams
+                )
+             OR tf.away_team_id IN (
+                  SELECT id FROM squad_tournament_teams
+                )
+        )
+        SELECT
+          (SELECT COUNT(*) FROM squad_memberships sm
+           WHERE sm.squad_id = target.id) AS player_memberships,
+          (SELECT COUNT(*) FROM squad_memberships sm
+           WHERE sm.parent_squad_id = target.id
+             AND sm.squad_id <> target.id) AS other_squad_parent_memberships,
+          (SELECT COUNT(*) FROM squad_staff sf
+           WHERE sf.squad_id = target.id) AS squad_staff,
+          (SELECT COUNT(*) FROM squad_staff sf
+           WHERE sf.squad_id = target.id AND sf.status = 'PENDING')
+             AS pending_squad_staff,
+          (SELECT COUNT(*) FROM squad_invites si
+           WHERE si.squad_id = target.id) AS squad_invitations,
+          (SELECT COUNT(*) FROM squad_invites si
+           WHERE si.squad_id = target.id AND si.status = 'PENDING')
+             AS pending_squad_invitations,
+          (SELECT COUNT(*) FROM squad_roster_claims src
+           WHERE src.squad_id = target.id) AS roster_claims,
+          (SELECT COUNT(*) FROM squad_roster_claims src
+           WHERE src.squad_id = target.id AND src.status = 'PENDING')
+             AS pending_roster_claims,
+          (SELECT COUNT(*) FROM squad_lineups sl
+           WHERE sl.squad_id = target.id) AS squad_lineups,
+          (SELECT COUNT(*) FROM training_sessions ts
+           WHERE ts.squad_id = target.id) AS training_sessions,
+          (SELECT COUNT(*) FROM training_attendance ta
+           JOIN training_sessions ts ON ts.id = ta.session_id
+           WHERE ts.squad_id = target.id) AS attendance_records,
+          (SELECT COUNT(*) FROM friendly_matches fm
+           WHERE fm.home_squad_id = target.id) AS friendly_matches_hosted,
+          (SELECT COUNT(*) FROM friendly_matches fm
+           WHERE fm.away_squad_id = target.id) AS friendly_matches_away,
+          (SELECT COUNT(*) FROM player_match_ratings pmr
+           WHERE pmr.squad_id = target.id) AS player_match_ratings,
+          (SELECT COUNT(*) FROM career_history ch
+           WHERE ch.squad_id = target.id) AS career_history,
+          (SELECT COUNT(*) FROM squad_transfer_offers sto
+           WHERE sto.from_squad_id = target.id) AS transfer_offers_from,
+          (SELECT COUNT(*) FROM squad_transfer_offers sto
+           WHERE sto.to_squad_id = target.id) AS transfer_offers_to,
+          (SELECT COUNT(*) FROM squad_tournament_teams) AS tournament_registrations,
+          (SELECT COUNT(DISTINCT tournament_id)
+           FROM squad_tournament_teams) AS tournaments,
+          (SELECT COUNT(*) FROM related_tournament_fixtures)
+            AS tournament_fixtures,
+          (SELECT COUNT(DISTINCT tme.id)
+           FROM tournament_match_events tme
+           WHERE tme.fixture_id IN (
+                   SELECT id FROM related_tournament_fixtures
+                 )
+              OR tme.team_id IN (
+                   SELECT id FROM squad_tournament_teams
+                 )) AS tournament_match_events,
+          (SELECT COUNT(*) FROM conversations c
+           WHERE c.squad_id = target.id) AS squad_conversations,
+          (SELECT COUNT(*) FROM conversation_members cm
+           JOIN conversations c ON c.id = cm.conversation_id
+           WHERE c.squad_id = target.id) AS conversation_members,
+          (SELECT COUNT(*) FROM messages m
+           JOIN conversations c ON c.id = m.conversation_id
+           WHERE c.squad_id = target.id) AS squad_messages,
+          (SELECT COUNT(*) FROM coach_squad_creation_requests csc
+           WHERE csc.squad_id = target.id) AS squad_creation_requests
+        FROM target
+        """,
+        (squad_id,),
+    ).fetchone()
+    return dict(row)
+
+
+def _build_squad_deletion_preview(squad: dict, counts: dict) -> dict:
+    affected_records = {
+        "playerMemberships": counts["player_memberships"],
+        "otherSquadParentMemberships": counts["other_squad_parent_memberships"],
+        "squadStaff": {
+            "total": counts["squad_staff"],
+            "pending": counts["pending_squad_staff"],
+        },
+        "squadInvitations": {
+            "total": counts["squad_invitations"],
+            "pending": counts["pending_squad_invitations"],
+        },
+        "rosterClaims": {
+            "total": counts["roster_claims"],
+            "pending": counts["pending_roster_claims"],
+        },
+        "squadLineups": counts["squad_lineups"],
+        "trainingSessions": counts["training_sessions"],
+        "attendanceRecords": counts["attendance_records"],
+        "friendlyMatches": {
+            "hostedBySquad": counts["friendly_matches_hosted"],
+            "awayAgainstSquad": counts["friendly_matches_away"],
+            "total": (
+                counts["friendly_matches_hosted"]
+                + counts["friendly_matches_away"]
+            ),
+        },
+        "playerMatchRatings": counts["player_match_ratings"],
+        "careerHistory": counts["career_history"],
+        "transferOffers": {
+            "fromSquad": counts["transfer_offers_from"],
+            "toSquad": counts["transfer_offers_to"],
+        },
+        "tournamentRecords": {
+            "registrations": counts["tournament_registrations"],
+            "tournaments": counts["tournaments"],
+            "fixtures": counts["tournament_fixtures"],
+            "matchEvents": counts["tournament_match_events"],
+        },
+        "squadConversations": counts["squad_conversations"],
+        "conversationMembers": counts["conversation_members"],
+        "squadMessages": counts["squad_messages"],
+        "squadCreationRequests": counts["squad_creation_requests"],
+    }
+
+    protected_counts = {
+        "trainingSessions": counts["training_sessions"],
+        "attendanceRecords": counts["attendance_records"],
+        "otherSquadParentMemberships": counts[
+            "other_squad_parent_memberships"
+        ],
+        "friendlyMatches": (
+            counts["friendly_matches_hosted"] + counts["friendly_matches_away"]
+        ),
+        "tournamentRecords": (
+            counts["tournament_registrations"]
+            + counts["tournament_fixtures"]
+            + counts["tournament_match_events"]
+        ),
+        "playerMatchRatings": counts["player_match_ratings"],
+        "careerHistory": counts["career_history"],
+    }
+    blocked_reasons = [
+        f"{category} contains {count} protected record(s)."
+        for category, count in protected_counts.items()
+        if count
+    ]
+
+    return {
+        "squadId": str(squad["id"]),
+        "squadName": squad["name"],
+        "archived": squad["archived_at"] is not None,
+        "requestingCoachOwnsSquad": True,
+        "eligibleForPermanentDeletion": not blocked_reasons,
+        "blockedReasons": blocked_reasons,
+        "affectedRecords": affected_records,
+        "preservation": {
+            "playerAccounts": "Preserved",
+            "membershipsInOtherSquads": "Preserved",
+        },
+    }
+
+
 def _require_head_coach(identity: dict) -> None:
     if identity["coach_type"] != CoachType.HEAD_COACH.value:
         raise HTTPException(
@@ -305,7 +605,7 @@ def get_platform_coach(
             identity = _coach_identity(connection, current_user.clerk_user_id)
             squads = _page(
                 connection,
-                """
+                f"""
                 SELECT page_row.id, page_row.squad_code AS "squadCode",
                        page_row.name, page_row.age_category AS "ageCategory",
                        page_row.logo_url AS "logoUrl",
@@ -317,11 +617,12 @@ def get_platform_coach(
                   SELECT s.id, s.squad_code, s.name, s.age_category,
                          s.logo_url, s.region_state,
                          sf.status AS staff_status, sf.role AS staff_role,
-                         s.created_at
+                         s.archived_at, s.archived_by, s.created_at
                   FROM squad_staff sf
                   JOIN squads s ON s.id = sf.squad_id
                   WHERE sf.coach_user_id = %s
                     AND sf.status IN ('ACTIVE', 'PENDING')
+                    AND s.archived_at IS NULL
                 ) AS page_row
                 WHERE TRUE
                 """,
@@ -420,6 +721,7 @@ def invite_assistant_coach(
             inviter = _coach_identity(connection, current_user.clerk_user_id)
             _require_head_coach(inviter)
             staff = _require_squad_staff(connection, squad_id, inviter["user_id"])
+            _require_squad_active(connection, squad_id)
             if staff["role"] != "HEAD_COACH":
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -533,6 +835,21 @@ def respond_to_staff_invite(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Only assistant coaches can respond to staff invitations",
                 )
+            pending = connection.execute(
+                """
+                SELECT squad_id
+                FROM squad_staff
+                WHERE id = %s AND coach_user_id = %s
+                  AND role = 'ASSISTANT_COACH' AND status = 'PENDING'
+                """,
+                (invite_id, coach["user_id"]),
+            ).fetchone()
+            if not pending:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Pending staff invitation not found",
+                )
+            _require_squad_active(connection, pending["squad_id"])
             row = connection.execute(
                 """
                 UPDATE squad_staff
@@ -562,27 +879,84 @@ def respond_to_staff_invite(
 @router.post("/squads", status_code=status.HTTP_201_CREATED)
 def create_platform_squad(
     payload: SquadCreateInput,
+    idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
+    request: Request,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     pool: Annotated[ConnectionPool, Depends(get_pool)],
 ) -> dict:
+    fingerprint = _idempotency_fingerprint(
+        "create_squad",
+        payload.model_dump(mode="json"),
+        request.app.state.settings.clerk_secret_key.get_secret_value(),
+    )
     try:
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
             _require_head_coach(coach)
+            squad_id = uuid4()
+            reservation = connection.execute(
+                """
+                INSERT INTO coach_squad_creation_requests (
+                    coach_user_id, idempotency_key, request_fingerprint, squad_id
+                )
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (coach_user_id, idempotency_key) DO NOTHING
+                RETURNING squad_id
+                """,
+                (coach["user_id"], idempotency_key, fingerprint, squad_id),
+            ).fetchone()
+
+            if not reservation:
+                previous = connection.execute(
+                    """
+                    SELECT request_fingerprint, squad_id
+                    FROM coach_squad_creation_requests
+                    WHERE coach_user_id = %s AND idempotency_key = %s
+                    FOR UPDATE
+                    """,
+                    (coach["user_id"], idempotency_key),
+                ).fetchone()
+                if not previous:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="The original squad request could not be retrieved",
+                    )
+                if previous["request_fingerprint"] != fingerprint:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Idempotency-Key was already used with a different request",
+                    )
+                row = connection.execute(
+                    """
+                    SELECT id, squad_code, name, squad_category, region_state,
+                           age_category, logo_url, created_at
+                    FROM squads
+                    WHERE id = %s AND head_coach_id = %s
+                    """,
+                    (previous["squad_id"], coach["user_id"]),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="The original squad for this request is no longer available",
+                    )
+                return _camelize(row)
+
             row = None
             for _ in range(SQUAD_CODE_ATTEMPTS):
                 row = connection.execute(
                     """
                     INSERT INTO squads (
-                      squad_code, name, squad_category, region_state, coach_id,
+                      id, squad_code, name, squad_category, region_state, coach_id,
                       head_coach_id, age_category, logo_url
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (squad_code) DO NOTHING
                     RETURNING id, squad_code, name, squad_category,
                               region_state, age_category, logo_url, created_at
                     """,
                     (
+                        squad_id,
                         _generate_code("SE"),
                         payload.name.strip(),
                         payload.squad_category.value,
@@ -616,35 +990,106 @@ def create_platform_squad(
         raise _http_database_error(error) from error
 
 
+@router.patch("/squads/{squad_id}/archive")
+def archive_platform_squad(
+    squad_id: UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    pool: Annotated[ConnectionPool, Depends(get_pool)],
+) -> dict:
+    try:
+        with transaction(pool) as connection:
+            coach = _coach_identity(connection, current_user.clerk_user_id)
+            _require_head_coach(coach)
+            return _transition_squad_archive(
+                connection, squad_id, coach["user_id"], archived=True
+            )
+    except HTTPException:
+        raise
+    except (PoolTimeout, psycopg.Error) as error:
+        raise _http_database_error(error) from error
+
+
+@router.patch("/squads/{squad_id}/restore")
+def restore_platform_squad(
+    squad_id: UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    pool: Annotated[ConnectionPool, Depends(get_pool)],
+) -> dict:
+    try:
+        with transaction(pool) as connection:
+            coach = _coach_identity(connection, current_user.clerk_user_id)
+            _require_head_coach(coach)
+            return _transition_squad_archive(
+                connection, squad_id, coach["user_id"], archived=False
+            )
+    except HTTPException:
+        raise
+    except (PoolTimeout, psycopg.Error) as error:
+        raise _http_database_error(error) from error
+
+
+@router.get("/squads/{squad_id}/deletion-preview")
+def preview_platform_squad_deletion(
+    squad_id: UUID,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    pool: Annotated[ConnectionPool, Depends(get_pool)],
+) -> dict:
+    try:
+        with transaction(pool) as connection:
+            coach = _coach_identity(connection, current_user.clerk_user_id)
+            _require_head_coach(coach)
+            squad = _owned_head_coach_squad(
+                connection, squad_id, coach["user_id"]
+            )
+            if squad["archived_at"] is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Only archived squads can be considered for permanent deletion",
+                )
+            counts = _squad_deletion_preview_counts(connection, squad_id)
+            return _build_squad_deletion_preview(squad, counts)
+    except HTTPException:
+        raise
+    except (PoolTimeout, psycopg.Error) as error:
+        raise _http_database_error(error) from error
+
+
 @router.get("/squads")
 def list_platform_squads(
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     pool: Annotated[ConnectionPool, Depends(get_pool)],
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
+    archived: bool = False,
 ) -> dict:
     try:
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
+            archive_filter = "IS NOT NULL" if archived else "IS NULL"
+            staff_status_filter = "= 'ACTIVE'" if archived else "IN ('ACTIVE', 'PENDING')"
             return _page_response(_page(
                 connection,
-                """
+                f"""
                 SELECT page_row.id, page_row.squad_code AS "squadCode",
                        page_row.name, page_row.age_category AS "ageCategory",
                        page_row.logo_url AS "logoUrl",
                        page_row.squad_category AS "squadCategory",
                        page_row.region_state AS "regionState",
+                       page_row.archived_at AS "archivedAt",
+                       page_row.archived_by AS "archivedBy",
                        page_row.staff_role AS role,
                        page_row.staff_status AS status,
                        page_row.created_at
                 FROM (
                   SELECT s.id, s.squad_code, s.name, s.age_category,
                          s.logo_url, s.squad_category, s.region_state,
+                         s.archived_at, s.archived_by,
                          sf.role AS staff_role, sf.status AS staff_status,
                          s.created_at
                   FROM squad_staff sf
                   JOIN squads s ON s.id = sf.squad_id
-                  WHERE sf.coach_user_id = %s AND sf.status IN ('ACTIVE', 'PENDING')
+                  WHERE sf.coach_user_id = %s AND sf.status {staff_status_filter}
+                    AND s.archived_at {archive_filter}
                 ) AS page_row
                 WHERE TRUE
                 """,
@@ -719,6 +1164,7 @@ def invite_platform_player(
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
             _require_squad_staff(connection, squad_id, coach["user_id"])
+            _require_squad_active(connection, squad_id)
             player = connection.execute(
                 "SELECT id FROM users WHERE id = %s AND role = 'PLAYER'",
                 (payload.user_id,),
@@ -775,28 +1221,102 @@ def invite_platform_player(
 def pre_register_squad_player(
     squad_id: UUID,
     payload: CreateRosterClaimInput,
+    idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
+    request: Request,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     pool: Annotated[ConnectionPool, Depends(get_pool)],
 ) -> dict:
+    fingerprint = _idempotency_fingerprint(
+        "pre_register_player",
+        {
+            "squadId": str(squad_id),
+            **payload.model_dump(mode="json"),
+        },
+        request.app.state.settings.clerk_secret_key.get_secret_value(),
+    )
     try:
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
             _require_squad_staff(connection, squad_id, coach["user_id"])
+            _require_squad_active(connection, squad_id)
+
+            player_id = uuid4()
+            reservation = connection.execute(
+                """
+                INSERT INTO coach_player_preregistration_requests (
+                    coach_user_id, idempotency_key, request_fingerprint, player_user_id
+                )
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (coach_user_id, idempotency_key) DO NOTHING
+                RETURNING player_user_id
+                """,
+                (coach["user_id"], idempotency_key, fingerprint, player_id),
+            ).fetchone()
+
+            if not reservation:
+                previous = connection.execute(
+                    """
+                    SELECT request_fingerprint, player_user_id
+                    FROM coach_player_preregistration_requests
+                    WHERE coach_user_id = %s AND idempotency_key = %s
+                    FOR UPDATE
+                    """,
+                    (coach["user_id"], idempotency_key),
+                ).fetchone()
+                if not previous:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="The original player request could not be retrieved",
+                    )
+                if previous["request_fingerprint"] != fingerprint:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Idempotency-Key was already used with a different request",
+                    )
+                player = connection.execute(
+                    """
+                    SELECT u.id, u.player_uuid, u.username, u.display_name,
+                           u.position, u.is_roster_placeholder
+                    FROM users u
+                    WHERE u.id = %s
+                      AND EXISTS (
+                          SELECT 1 FROM squad_memberships sm
+                          WHERE sm.user_id = u.id AND sm.squad_id = %s
+                      )
+                    """,
+                    (previous["player_user_id"], squad_id),
+                ).fetchone()
+                if not player:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="The original player for this request is no longer available",
+                    )
+                return {
+                    "id": str(player["id"]),
+                    "playerUuid": player["player_uuid"],
+                    "username": player["username"],
+                    "displayName": player["display_name"],
+                    "position": player["position"],
+                    "isRosterPlaceholder": player["is_roster_placeholder"],
+                }
+
             player = None
             for _ in range(5):
                 player_uuid = _generate_player_uuid()
                 row = connection.execute(
                     """
                     INSERT INTO users (
-                      clerk_id, role, onboarded, player_uuid, username,
+                      id, clerk_id, role, onboarded, player_uuid, username,
                       display_name, position, is_roster_placeholder,
                       pre_registered_name
                     )
-                    VALUES (%s, 'PLAYER', FALSE, %s, %s, %s, %s, TRUE, TRUE)
+                    VALUES (%s, %s, 'PLAYER', FALSE, %s, %s, %s, %s, TRUE, TRUE)
                     ON CONFLICT DO NOTHING
-                    RETURNING id, player_uuid, username, display_name, position
+                    RETURNING id, player_uuid, username, display_name, position,
+                              is_roster_placeholder
                     """,
                     (
+                        player_id,
                         f"pending_player:{player_uuid}",
                         player_uuid,
                         f"pending_{player_uuid[3:].lower()}",
@@ -827,7 +1347,7 @@ def pre_register_squad_player(
                 "username": player["username"],
                 "displayName": player["display_name"],
                 "position": player["position"],
-                "isRosterPlaceholder": True,
+                "isRosterPlaceholder": player["is_roster_placeholder"],
             }
     except HTTPException:
         raise
@@ -955,6 +1475,7 @@ def create_roster_claim(
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
             _require_squad_staff(connection, squad_id, coach["user_id"])
+            _require_squad_active(connection, squad_id)
             row = connection.execute(
                 """
                 INSERT INTO squad_roster_claims (
@@ -1003,6 +1524,7 @@ def revoke_roster_claim(
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
             _require_squad_staff(connection, squad_id, coach["user_id"])
+            _require_squad_active(connection, squad_id)
             row = connection.execute(
                 """
                 UPDATE squad_roster_claims
@@ -1034,6 +1556,7 @@ def assign_platform_captain(
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
             _require_squad_staff(connection, squad_id, coach["user_id"])
+            _require_squad_active(connection, squad_id)
             connection.execute(
                 "SELECT id FROM squads WHERE id = %s FOR UPDATE",
                 (squad_id,),
@@ -1088,6 +1611,7 @@ def update_platform_player_stats(
         with transaction(pool) as connection:
             coach = _coach_identity(connection, current_user.clerk_user_id)
             _require_squad_staff(connection, squad_id, coach["user_id"])
+            _require_squad_active(connection, squad_id)
             membership = connection.execute(
                 """
                 SELECT id FROM squad_memberships

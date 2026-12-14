@@ -45,6 +45,34 @@ function formatAgeGroup(ageGroup) {
   return ageGroup;
 }
 
+function getProfileSquadName(squad) {
+  return squad?.recordType === "legacy"
+    ? squad.legacy?.teamName
+    : squad?.name;
+}
+
+function getProfileSquadLocation(squad) {
+  return squad?.recordType === "legacy"
+    ? squad.legacy?.cityLocation
+    : squad?.regionState;
+}
+
+function getProfileSquadPlaceText(squad) {
+  const place = getProfileSquadLocation(squad);
+  if (!place) return null;
+  return squad?.recordType === "legacy" ? place : `Region: ${place}`;
+}
+
+function getProfileSquadAgeCategory(squad) {
+  return squad?.recordType === "legacy"
+    ? squad.legacy?.ageGroup
+    : squad?.ageCategory;
+}
+
+function getProfileSquadLogoUrl(squad) {
+  return squad?.logoUrl;
+}
+
 function NavigationIcon({ name }) {
   const iconContent = {
     dashboard: (
@@ -237,7 +265,9 @@ function CoachDashboard() {
   const [profileRequest, setProfileRequest] = useState(0);
   const logoRefreshAttempted = useRef(false);
   const firstSquad = coachResult?.squads?.[0] ?? null;
-  const teamLogoUrl = firstSquad?.teamLogoUrl;
+  const teamPlaceLabel = firstSquad?.recordType === "legacy" ? "Location" : "Region";
+  const teamPlaceText = getProfileSquadPlaceText(firstSquad);
+  const teamLogoUrl = getProfileSquadLogoUrl(firstSquad);
   const fetchCoachProfile = useCallback(async () => {
     const token = await getToken();
     return getCoachMe(token);
@@ -295,7 +325,7 @@ function CoachDashboard() {
     logoRefreshAttempted.current = true;
     try {
       const result = await fetchCoachProfile();
-      const refreshedLogoUrl = result.squads[0]?.teamLogoUrl;
+      const refreshedLogoUrl = getProfileSquadLogoUrl(result.squads[0]);
       setCoachResult(result);
       if (!refreshedLogoUrl || refreshedLogoUrl === teamLogoUrl) {
         setLogoUnavailable(true);
@@ -490,21 +520,24 @@ function CoachDashboard() {
                 <h2>
                   {isLoadingCoach
                     ? "Loading team..."
-                    : firstSquad?.teamName || (coachError ? "Team details unavailable" : "No squad found")}
+                    : getProfileSquadName(firstSquad) || (coachError ? "Team details unavailable" : "No squad found")}
                 </h2>
                 <div className="coach-dashboard__team-meta">
                   <span>
                     <NavigationIcon name="profile" />
                     {isLoadingCoach
-                      ? "Loading location..."
-                      : firstSquad?.cityLocation || (coachError ? "Location unavailable" : "No location set")}
+                      ? `Loading ${teamPlaceLabel.toLowerCase()}...`
+                      : teamPlaceText ||
+                        (coachError
+                          ? `${teamPlaceLabel} unavailable`
+                          : `No ${teamPlaceLabel.toLowerCase()} set`)}
                   </span>
                   <i aria-hidden="true" />
                   <span>
                     {isLoadingCoach
                       ? "Loading age group..."
-                      : firstSquad?.ageGroup
-                        ? formatAgeGroup(firstSquad.ageGroup)
+                      : getProfileSquadAgeCategory(firstSquad)
+                        ? formatAgeGroup(getProfileSquadAgeCategory(firstSquad))
                         : coachError
                           ? "Age group unavailable"
                           : "No age group set"}
