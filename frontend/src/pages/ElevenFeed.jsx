@@ -3,6 +3,7 @@ import { useAuth } from "@clerk/clerk-react";
 import { useNavigate } from "react-router-dom";
 import { ElevnAdSlot } from "../components/ElevnAdSlot";
 import { GO_API_BASE } from "../services/apiBase";
+import { uploadMedia } from "../services/mediaUpload";
 
 const API_URL = GO_API_BASE;
 
@@ -15,6 +16,7 @@ export default function ElevenFeed() {
   const [loading, setLoading] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [toast, setToast] = useState("");
+  const [postsUsed, setPostsUsed] = useState(0);
   const sentinel = useRef(null);
   const loadingRequest = useRef(false);
 
@@ -23,6 +25,13 @@ export default function ElevenFeed() {
     const value = token ? { Authorization: "Bearer " + token } : {};
     return json ? { ...value, "Content-Type": "application/json" } : value;
   }, [getToken]);
+
+  const refreshQuota = useCallback(async () => {
+    const response = await fetch(`${API_URL}/api/posts/quota`, { headers: await headers() });
+    if (!response.ok) throw new Error("Could not load your post limit.");
+    const quota = await response.json();
+    setPostsUsed(quota.used);
+  }, [headers]);
 
   const load = useCallback(async (nextCursor = "") => {
     if (loadingRequest.current) return;
@@ -51,6 +60,18 @@ export default function ElevenFeed() {
     });
     return () => { active = false; };
   }, [load]);
+  useEffect(() => {
+    let active = true;
+    const updateQuota = () => {
+      if (active) refreshQuota().catch((error) => setToast(error.message));
+    };
+    Promise.resolve().then(updateQuota);
+    const interval = window.setInterval(updateQuota, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [refreshQuota]);
   useEffect(() => {
     if (!sentinel.current || !cursor) return;
     const observer = new IntersectionObserver((entries) => {
@@ -159,13 +180,13 @@ export default function ElevenFeed() {
       )}
       <div ref={sentinel} className="eleven-feed-sentinel" />
       {loading && <p className="eleven-feed-loading">Loading…</p>}
-      {composerOpen && <UploadComposer onClose={() => setComposerOpen(false)} onPublished={() => { setComposerOpen(false); setPosts([]); setCursor(""); load(); }} />}
+      {composerOpen && <UploadComposer postsUsed={postsUsed} onQuotaChange={setPostsUsed} onClose={() => setComposerOpen(false)} onPublished={() => { setComposerOpen(false); setPosts([]); setCursor(""); load(); refreshQuota().catch((error) => setToast(error.message)); }} />}
       {toast && <div className="eleven-toast" role="status">{toast}</div>}
     </section>
   );
 }
 
-function UploadComposer({ onClose, onPublished }) {
+function UploadComposer({ postsUsed, onQuotaChange, onClose, onPublished }) {
   const { getToken } = useAuth();
   const [kind, setKind] = useState("CLIP");
   const [caption, setCaption] = useState("");
@@ -200,24 +221,28 @@ function UploadComposer({ onClose, onPublished }) {
       const auth = token ? { Authorization: "Bearer " + token } : {};
       let media = [];
       if (file) {
-        const form = new FormData();
-        form.append("media", file);
-        form.append("mediaType", file.type.startsWith("video/") ? "video" : "image");
-        form.append("durationSeconds", String(duration));
-        const upload = await fetch(`${API_URL}/api/posts/media`, { method: "POST", headers: auth, body: form });
-        if (!upload.ok) throw new Error(await upload.text());
-        const uploaded = await upload.json();
-        media = [{ key: uploaded.key, mediaType: uploaded.mediaType, durationSeconds: uploaded.durationSeconds }];
+        const uploaded = await uploadMedia(file, "post", getToken);
+        media = [{ key: uploaded.objectKey, mediaType: uploaded.mediaType, durationSeconds: duration }];
       }
       const response = await fetch(`${API_URL}/api/posts`, {
         method: "POST",
         headers: { ...auth, "Content-Type": "application/json" },
         body: JSON.stringify({ caption: caption.trim(), visibility: "public", postType: kind, media }),
       });
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        if (result.error === "DAILY_POST_LIMIT_REACHED") onQuotaChange(result.used || 3);
+        const caught = new Error(result.message || result.error || "Could not publish post.");
+        caught.code = result.error;
+        caught.data = result;
+        throw caught;
+      }
       onPublished();
     } catch (caught) {
-      setError(caught.message);
+      if (caught.code === "DAILY_POST_LIMIT_REACHED") onQuotaChange(caught.data?.used || 3);
+      setError(caught.code === "DAILY_POST_LIMIT_REACHED"
+        ? `${caught.message} (${Math.min(caught.data?.used ?? postsUsed, 3)}/3 posts used in the last 24h).`
+        : caught.message);
     } finally {
       setPublishing(false);
     }
@@ -232,11 +257,12 @@ function UploadComposer({ onClose, onPublished }) {
           <button type="button" className={kind === "CLIP" ? "active" : ""} onClick={() => setKind("CLIP")}>Highlight Clip</button>
           <button type="button" className={kind === "STANDARD" ? "active" : ""} onClick={() => setKind("STANDARD")}>Standard Post</button>
         </div>
+        <p className="eleven-selected-file">{Math.min(postsUsed, 3)}/3 posts used in the last 24h</p>
         <textarea value={caption} onChange={(event) => setCaption(event.target.value)} maxLength={1000} placeholder="Share your football journey…" />
         <label className="eleven-media-picker">Choose photo or video<input type="file" accept="image/*,video/mp4,video/webm" onChange={selectFile} /></label>
         {file && <p className="eleven-selected-file">{file.name}</p>}
         {error && <p className="eleven-feed-error">{error}</p>}
-        <button type="button" className="eleven-publish" onClick={publish} disabled={publishing}>{publishing ? "Publishing…" : "Publish"}</button>
+        <button type="button" className="eleven-publish" onClick={publish} disabled={publishing || postsUsed >= 3}>{publishing ? "Publishing…" : "Publish"}</button>
       </section>
     </div>
   );

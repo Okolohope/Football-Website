@@ -146,11 +146,16 @@ func main() {
 	mux.Handle("/api/player/pre-registration/", s.withSecurity(http.HandlerFunc(s.lookupPreRegisteredPlayer)))
 	mux.Handle("/api/player/roster-claims/lookup", s.withSecurity(s.requireAuth(http.HandlerFunc(s.lookupRosterClaim))))
 	mux.Handle("/api/player/avatar", s.withSecurity(s.requireAuth(http.HandlerFunc(s.uploadAvatar))))
+	mux.Handle("/api/media/presign", s.withSecurity(s.requireAuth(http.HandlerFunc(s.presignMedia))))
+	mux.Handle("/api/clips", s.withSecurity(s.requireAuth(http.HandlerFunc(s.clips))))
+	mux.Handle("/api/clips/{clipID}", s.withSecurity(s.requireAuth(http.HandlerFunc(s.deleteClip))))
 	mux.Handle("/api/posts/media", s.withSecurity(s.requireAuth(http.HandlerFunc(s.uploadPostMedia))))
 	mux.Handle("/api/posts/feed", s.withSecurity(s.requireAuth(http.HandlerFunc(s.postFeed))))
+	mux.Handle("/api/posts/quota", s.withSecurity(s.requireAuth(http.HandlerFunc(s.postQuota))))
 	mux.Handle("/api/posts/like/", s.withSecurity(s.requireAuth(http.HandlerFunc(s.toggleLike))))
 	mux.Handle("/api/posts/comment/", s.withSecurity(s.requireAuth(http.HandlerFunc(s.comments))))
 	mux.Handle("/api/posts", s.withSecurity(s.requireAuth(http.HandlerFunc(s.posts))))
+	mux.Handle("/api/posts/{postID}", s.withSecurity(s.requireAuth(http.HandlerFunc(s.deletePost))))
 	mux.Handle("/api/follows/", s.withSecurity(s.requireAuth(http.HandlerFunc(s.follow))))
 	mux.Handle("/api/search", s.withSecurity(s.requireAuth(http.HandlerFunc(s.search))))
 	mux.Handle("/api/teams", s.withSecurity(s.requireAuth(http.HandlerFunc(s.teams))))
@@ -200,6 +205,7 @@ func (s *server) withSecurity(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Next-Cursor")
 		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1487,33 +1493,8 @@ func (s *server) posts(w http.ResponseWriter, r *http.Request) {
 		input.PostType = "STANDARD"
 	}
 	userID := r.Context().Value(userIDKey{}).(string)
-	var count int
-	if err := s.db.QueryRow(r.Context(), `
-		SELECT COUNT(*) FROM posts
-		WHERE author_id = $1 AND created_at >= date_trunc('day', NOW())
-	`, userID).Scan(&count); err != nil {
-		http.Error(w, "could not check daily post limit", http.StatusInternalServerError)
-		return
-	}
-	if count >= 3 {
-		http.Error(w, "daily post limit reached", http.StatusTooManyRequests)
-		return
-	}
-	tx, err := s.db.Begin(r.Context())
-	if err != nil {
-		http.Error(w, "could not create post", http.StatusInternalServerError)
-		return
-	}
-	defer tx.Rollback(r.Context())
-	var postID string
-	if err := tx.QueryRow(r.Context(), `
-		INSERT INTO posts(author_id, caption, visibility, post_type) VALUES($1, NULLIF($2, ''), $3, $4)
-		RETURNING id::TEXT
-	`, userID, input.Caption, input.Visibility, input.PostType).Scan(&postID); err != nil {
-		http.Error(w, "could not create post", http.StatusInternalServerError)
-		return
-	}
-	for index, media := range input.Media {
+	keys := make([]string, 0, len(input.Media))
+	for _, media := range input.Media {
 		if media.MediaType != "image" && media.MediaType != "video" {
 			http.Error(w, "invalid media type", http.StatusBadRequest)
 			return
@@ -1522,15 +1503,90 @@ func (s *server) posts(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "videos must be five minutes or shorter", http.StatusBadRequest)
 			return
 		}
-		if len(media.Key) == 0 || len(media.Key) > 500 {
+		if len(media.Key) == 0 || len(media.Key) > 500 || !strings.HasPrefix(media.Key, "posts/"+userID+"/") {
 			http.Error(w, "invalid media key", http.StatusBadRequest)
 			return
 		}
+		if s.storage == nil {
+			http.Error(w, "object storage is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if err := s.storage.objectExists(r.Context(), media.Key); err != nil {
+			http.Error(w, "uploaded media could not be found", http.StatusBadRequest)
+			return
+		}
+		keys = append(keys, media.Key)
+	}
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		http.Error(w, "could not create post", http.StatusInternalServerError)
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err := lockMediaQuota(r.Context(), tx, userID); err != nil {
+		http.Error(w, "could not check daily post limit", http.StatusInternalServerError)
+		return
+	}
+	for _, media := range input.Media {
+		var contentType string
+		err := tx.QueryRow(r.Context(), `
+			SELECT content_type FROM media_upload_reservations
+			WHERE user_id = $1 AND upload_type = 'post' AND object_key = $2 AND expires_at > NOW()
+		`, userID, media.Key).Scan(&contentType)
+		if err == nil && !strings.HasPrefix(contentType, media.MediaType+"/") {
+			http.Error(w, "post media type does not match uploaded file", http.StatusBadRequest)
+			return
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, "could not verify media upload", http.StatusInternalServerError)
+			return
+		}
+	}
+	var postCount, reservationCount int
+	if err := tx.QueryRow(r.Context(), `
+		SELECT COUNT(*) FROM posts
+		WHERE author_id = $1 AND created_at > NOW() - INTERVAL '24 hours'
+	`, userID).Scan(&postCount); err != nil {
+		http.Error(w, "could not check daily post limit", http.StatusInternalServerError)
+		return
+	}
+	if err := tx.QueryRow(r.Context(), `
+		SELECT COUNT(*) FROM media_upload_reservations
+		WHERE user_id = $1 AND upload_type = 'post' AND expires_at > NOW()
+		  AND NOT (object_key = ANY($2::TEXT[]))
+	`, userID, keys).Scan(&reservationCount); err != nil {
+		http.Error(w, "could not check daily post limit", http.StatusInternalServerError)
+		return
+	}
+	if postCount+reservationCount >= 3 {
+		writeQuotaError(w, http.StatusTooManyRequests, "DAILY_POST_LIMIT_REACHED",
+			"You can only create 3 posts every 24 hours.", postCount+reservationCount, 3)
+		return
+	}
+	var postID string
+	if err := tx.QueryRow(r.Context(), `
+		INSERT INTO posts(author_id, caption, visibility, post_type, created_at, expires_at)
+		VALUES($1, NULLIF($2, ''), $3, $4, NOW(), NOW() + INTERVAL '24 hours')
+		RETURNING id::TEXT
+	`, userID, input.Caption, input.Visibility, input.PostType).Scan(&postID); err != nil {
+		http.Error(w, "could not create post", http.StatusInternalServerError)
+		return
+	}
+	for index, media := range input.Media {
 		if _, err := tx.Exec(r.Context(), `
 			INSERT INTO post_media(post_id, media_type, object_key, duration_seconds, sort_order)
 			VALUES($1::UUID, $2, $3, NULLIF($4, 0), $5)
 		`, postID, media.MediaType, media.Key, media.DurationSeconds, index); err != nil {
 			http.Error(w, "could not save post media", http.StatusInternalServerError)
+			return
+		}
+	}
+	if len(keys) > 0 {
+		if _, err := tx.Exec(r.Context(), `
+			DELETE FROM media_upload_reservations
+			WHERE user_id = $1 AND upload_type = 'post' AND object_key = ANY($2::TEXT[])
+		`, userID, keys); err != nil {
+			http.Error(w, "could not confirm media upload", http.StatusInternalServerError)
 			return
 		}
 	}
@@ -1585,7 +1641,7 @@ func (s *server) uploadPostMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := r.Context().Value(userIDKey{}).(string)
-	key, err := s.storage.uploadPostMedia(r.Context(), userID, body, contentType, mediaType)
+	key, err := s.storage.uploadPostMedia(r.Context(), userID, body, contentType)
 	if err != nil {
 		http.Error(w, "media could not be uploaded", http.StatusInternalServerError)
 		return
@@ -1626,9 +1682,10 @@ func (s *server) postFeed(w http.ResponseWriter, r *http.Request) {
 		FROM posts p
 		JOIN player_profiles pp ON pp.user_id = p.author_id
 		LEFT JOIN users u ON u.clerk_id = p.author_id
-		WHERE p.visibility = 'public'
+		WHERE p.expires_at > NOW()
+		  AND (p.visibility = 'public'
 		   OR p.author_id = $1
-		   OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.author_id)
+		   OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.author_id))
 	`
 	args := []any{userID}
 	if hasCursor {
@@ -1671,8 +1728,16 @@ func (s *server) postFeed(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			url := ""
-			if s.storage != nil {
-				url, _ = s.storage.mediaURL(r.Context(), key)
+			if s.storage == nil {
+				mediaRows.Close()
+				http.Error(w, "object storage is not configured", http.StatusServiceUnavailable)
+				return
+			}
+			url, err = s.storage.mediaURL(r.Context(), key)
+			if err != nil {
+				mediaRows.Close()
+				http.Error(w, "could not create post media URL", http.StatusInternalServerError)
+				return
 			}
 			media = append(media, map[string]any{"type": mediaType, "url": url, "durationSeconds": duration, "sortOrder": sortOrder})
 		}
@@ -1798,13 +1863,13 @@ func (s *server) publicPlayer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	playerUUID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/player/"), "/")
-	var userID, displayName, username, position, avatarURL, statsPrivacy string
+	var userID, clerkID, displayName, username, position, avatarURL, statsPrivacy string
 	var followersCount, followingCount int64
 	err := s.db.QueryRow(r.Context(), `
-		SELECT id::TEXT, display_name, username, COALESCE(position,''),
+		SELECT id::TEXT, clerk_id, display_name, username, COALESCE(position,''),
 			COALESCE(avatar_url,''), stats_privacy, followers_count, following_count
 		FROM users WHERE player_uuid=$1 AND is_roster_placeholder = FALSE
-	`, playerUUID).Scan(&userID, &displayName, &username, &position, &avatarURL, &statsPrivacy, &followersCount, &followingCount)
+	`, playerUUID).Scan(&userID, &clerkID, &displayName, &username, &position, &avatarURL, &statsPrivacy, &followersCount, &followingCount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, "player not found", http.StatusNotFound)
 		return
@@ -1813,11 +1878,19 @@ func (s *server) publicPlayer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "player could not be loaded", http.StatusInternalServerError)
 		return
 	}
+	clips, err := s.profileClips(r.Context(), clerkID)
+	if err != nil {
+		log.Printf("load player profile clips: %v", err)
+		http.Error(w, "player clips could not be loaded", http.StatusInternalServerError)
+		return
+	}
+	isOwner := r.Context().Value(userIDKey{}).(string) == clerkID
 	if statsPrivacy != "EVERYONE" {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"playerUuid": playerUUID, "displayName": displayName, "username": username,
 			"position": position, "avatarUrl": avatarURL, "followersCount": followersCount,
 			"followingCount": followingCount, "statsPrivacy": statsPrivacy, "statsVisible": false,
+			"clips": clips, "isOwner": isOwner,
 		})
 		return
 	}
@@ -1832,6 +1905,7 @@ func (s *server) publicPlayer(w http.ResponseWriter, r *http.Request) {
 		"playerUuid": playerUUID, "displayName": displayName, "username": username,
 		"position": position, "avatarUrl": avatarURL, "followersCount": followersCount,
 		"followingCount": followingCount, "statsPrivacy": statsPrivacy, "statsVisible": true,
+		"clips": clips, "isOwner": isOwner,
 		"metrics": map[string]any{"matches": matches, "goals": goals, "assists": assists, "rating": rating},
 	})
 }

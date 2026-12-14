@@ -1776,3 +1776,76 @@
   text-decoration: none;
   font-weight: 800;
 }
+
+.eleven-profile-clips {
+  margin-top: 24px;
+}
+
+.eleven-profile-clips > header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.eleven-profile-clips h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.eleven-profile-clips > header span {
+  color: var(--eleven-muted);
+  font-size: 12px;
+}
+
+.eleven-profile-clips-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.eleven-profile-clips-grid article {
+  overflow: hidden;
+  border: 1px solid var(--eleven-line);
+  border-radius: 12px;
+  background: var(--eleven-card);
+}
+
+.eleven-profile-clips-grid img,
+.eleven-profile-clips-grid video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  background: #0d1419;
+}
+
+.eleven-profile-clips-grid article p {
+  margin: 10px;
+  font-size: 13px;
+}
+
+.eleven-profile-clips-grid article button {
+  margin: 0 10px 10px;
+  border: 1px solid var(--eleven-line);
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: white;
+  background: transparent;
+}
+
+.eleven-profile-clip-upload {
+  display: grid;
+  gap: 10px;
+  max-width: 480px;
+  margin-top: 16px;
+}
+
+.eleven-profile-clip-upload > input {
+  min-height: 42px;
+  border: 1px solid var(--eleven-line);
+  border-radius: 10px;
+  padding: 0 12px;
+  color: white;
+  background: #0d1419;
+}
