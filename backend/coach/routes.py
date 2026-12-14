@@ -15,8 +15,10 @@ from .auth import AuthenticatedUser, get_current_user
 from .database import transaction
 from .schemas import (
     CoachMeResult,
+    CoachMeSquad,
     CoachOnboardingInput,
     CoachProfile,
+    LegacyCoachMeSquadDetails,
     OnboardingResult,
     Squad,
     SquadCreateInput,
@@ -55,6 +57,42 @@ async def _signed_squad(row: dict, storage: ObjectStorage | None) -> Squad:
     if row["team_logo_key"] and storage is not None:
         logo_url = await storage.signed_url(row["team_logo_key"])
     return Squad.model_validate({**row, "team_logo_url": logo_url})
+
+
+async def _coach_me_squad(row: dict, storage: ObjectStorage | None) -> CoachMeSquad:
+    logo_url = row["logo_url"]
+    if row["team_logo_key"] and storage is not None:
+        logo_url = await storage.signed_url(row["team_logo_key"])
+
+    is_canonical = all(
+        row[field] is not None
+        for field in ("squad_code", "name", "age_category", "squad_category")
+    )
+    legacy = None
+    if not is_canonical:
+        legacy = LegacyCoachMeSquadDetails.model_validate(
+            {
+                "team_name": row["team_name"],
+                "city_location": row["city_location"],
+                "home_ground_pitch": row["home_ground_pitch"],
+                "age_group": row["age_group"],
+            }
+        )
+
+    return CoachMeSquad.model_validate(
+        {
+            "record_type": "canonical" if is_canonical else "legacy",
+            "id": row["id"],
+            "squad_code": row["squad_code"],
+            "name": row["name"],
+            "age_category": row["age_category"],
+            "logo_url": logo_url,
+            "squad_category": row["squad_category"],
+            "region_state": row["region_state"],
+            "legacy": legacy,
+            "created_at": row["created_at"],
+        }
+    )
 
 
 async def _signed_tournament(
@@ -772,13 +810,16 @@ async def get_my_coach_profile(
                     status_code=status.HTTP_404_NOT_FOUND, detail="Coach profile not found")
             squad_rows = connection.execute(
                 """
-                SELECT id, team_name, city_location, home_ground_pitch,
-                       team_logo_key, age_group, created_at
-                FROM squads WHERE coach_id = %s ORDER BY created_at, id
+                SELECT id, squad_code, name, age_category, logo_url,
+                       squad_category, region_state, team_name, city_location,
+                       home_ground_pitch, age_group, team_logo_key, created_at
+                FROM squads
+                WHERE coach_id = %s AND archived_at IS NULL
+                ORDER BY created_at, id
                 """,
                 (_get_authenticated_user_id(connection, current_user.clerk_user_id),),
             ).fetchall()
-        squads = [await _signed_squad(row, storage) for row in squad_rows]
+        squads = [await _coach_me_squad(row, storage) for row in squad_rows]
         return CoachMeResult(coach=CoachProfile.model_validate(coach_row), squads=squads)
     except HTTPException:
         raise
@@ -856,7 +897,9 @@ async def get_my_squads(
                 """
                 SELECT id, team_name, city_location, home_ground_pitch,
                        team_logo_key, age_group, created_at
-                FROM squads WHERE coach_id = %s ORDER BY created_at, id
+                FROM squads
+                WHERE coach_id = %s AND archived_at IS NULL
+                ORDER BY created_at, id
                 """,
                 (_get_authenticated_user_id(connection, current_user.clerk_user_id),),
             ).fetchall()

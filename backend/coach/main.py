@@ -46,7 +46,7 @@ def create_app(
             str((settings_override or get_settings()).frontend_origin)],
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
     )
     app.include_router(router)
     app.include_router(platform_router)

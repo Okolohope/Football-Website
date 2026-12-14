@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@clerk/clerk-react";
 import { coachApi } from "../services/elevnApi";
+import { idempotencyKeyFor, runGuardedSubmission } from "../services/guardedSubmission";
 
 const AGE_CATEGORIES = ["U9", "U12", "U13", "U15", "U17", "U21", "OPEN_SENIOR"];
 const PLAYER_POSITIONS = ["GK", "LB", "CB", "RB", "LWB", "RWB", "CDM", "CM", "CAM", "LM", "RM", "LW", "RW", "SS", "CF", "ST"];
@@ -8,9 +9,23 @@ const PLAYER_POSITIONS = ["GK", "LB", "CB", "RB", "LWB", "RWB", "CDM", "CM", "CA
 export default function CoachMySquad() {
   const { getToken } = useAuth();
   const [squads, setSquads] = useState([]);
+  const [archivedSquads, setArchivedSquads] = useState([]);
+  const [loadingSquads, setLoadingSquads] = useState(true);
   const [activeSquadId, setActiveSquadId] = useState("");
   const [roster, setRoster] = useState([]);
   const [selectedPlayer, setSelectedPlayer] = useState(null);
+  const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
+  const [archivingSquadId, setArchivingSquadId] = useState("");
+  const [restoringSquadId, setRestoringSquadId] = useState("");
+  const [viewingArchivedSquadId, setViewingArchivedSquadId] = useState("");
+  const [archivedRoster, setArchivedRoster] = useState([]);
+  const [loadingArchivedRosterId, setLoadingArchivedRosterId] = useState("");
+  const [creatingSquad, setCreatingSquad] = useState(false);
+  const [creatingPlayer, setCreatingPlayer] = useState(false);
+  const createSquadInFlight = useRef(false);
+  const createPlayerInFlight = useRef(false);
+  const squadIdempotency = useRef(null);
+  const playerIdempotency = useRef(null);
 
   // Create Squad Modal
   const [showCreate, setShowCreate] = useState(false);
@@ -44,18 +59,48 @@ export default function CoachMySquad() {
 
   const activeSquad = squads.find((s) => s.id === activeSquadId);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await coachApi.get("/api/coach/squads", getToken);
-        const list = res.items || [];
-        setSquads(list);
-        if (list[0]) setActiveSquadId(list[0].id);
-      } catch (e) {
-        setError(e.message);
-      }
-    })();
+  const fetchAllArchivedSquads = useCallback(async () => {
+    const items = [];
+    let cursor = null;
+    do {
+      const params = new URLSearchParams({ archived: "true", limit: "100" });
+      if (cursor) params.set("cursor", cursor);
+      const response = await coachApi.get(
+        `/api/coach/squads?${params.toString()}`,
+        getToken,
+      );
+      items.push(...(response.items || []));
+      cursor = response.nextCursor || null;
+    } while (cursor);
+    return { items };
   }, [getToken]);
+
+  const fetchSquadLists = useCallback(() => Promise.all([
+    coachApi.get("/api/coach/squads", getToken),
+    fetchAllArchivedSquads(),
+  ]), [fetchAllArchivedSquads, getToken]);
+
+  const applySquadLists = useCallback(([activeResponse, archivedResponse]) => {
+    const activeItems = activeResponse.items || [];
+    setSquads(activeItems);
+    setArchivedSquads(archivedResponse.items || []);
+    setActiveSquadId((current) =>
+      activeItems.some((squad) => squad.id === current)
+        ? current
+        : activeItems[0]?.id || "",
+    );
+  }, []);
+
+  const refreshSquadLists = useCallback(async () => {
+    applySquadLists(await fetchSquadLists());
+  }, [applySquadLists, fetchSquadLists]);
+
+  useEffect(() => {
+    fetchSquadLists()
+      .then(applySquadLists)
+      .catch((e) => setError(e.message))
+      .finally(() => setLoadingSquads(false));
+  }, [applySquadLists, fetchSquadLists]);
 
   useEffect(() => {
     if (!activeSquadId) return;
@@ -72,31 +117,106 @@ export default function CoachMySquad() {
 
 async function handleCreateSquad(e) {
     e.preventDefault();
+    await runGuardedSubmission(createSquadInFlight, setCreatingSquad, async () => {
+      setError("");
+      try {
+        const clubLogo =
+          activeSquad?.logoUrl ||
+          activeSquad?.logo_url ||
+          squads.find((s) => s.logoUrl || s.logo_url)?.logoUrl ||
+          squads.find((s) => s.logoUrl || s.logo_url)?.logo_url ||
+          null;
+
+        const payload = {
+          ...newSquad,
+          name: newSquad.name.trim(),
+          logoUrl: clubLogo,
+          regionState: newSquad.regionState.trim() || null,
+        };
+        const idempotencyKey = idempotencyKeyFor(squadIdempotency, payload);
+        const created = await coachApi.post(
+          "/api/coach/squads",
+          payload,
+          getToken,
+          { "Idempotency-Key": idempotencyKey },
+        );
+        squadIdempotency.current = null;
+        setSquads((prev) => [created, ...prev]);
+        setActiveSquadId(created.id);
+        setShowCreate(false);
+        setNewSquad({ name: "", ageCategory: "U17", squadCategory: "REGULATED_CLUB", logoUrl: "", regionState: "" });
+        setNotice(`Squad created! Squad ID: ${created.squadCode}`);
+      } catch (e) {
+        setError(e.message);
+      }
+    });
+  }
+
+  async function handleArchiveSquad() {
+    if (!activeSquad) return;
+    const squadName = activeSquad.name;
+    setArchivingSquadId(activeSquad.id);
     setError("");
     try {
-      const clubLogo =
-        activeSquad?.logoUrl ||
-        activeSquad?.logo_url ||
-        squads.find((s) => s.logoUrl || s.logo_url)?.logoUrl ||
-        squads.find((s) => s.logoUrl || s.logo_url)?.logo_url ||
-        null;
-
-      const payload = {
-        ...newSquad,
-        name: newSquad.name.trim(),
-        logoUrl: clubLogo,
-        regionState: newSquad.regionState.trim() || null,
-      };
-      const created = await coachApi.post("/api/coach/squads", payload, getToken);
-      setSquads((prev) => [created, ...prev]);
-      setActiveSquadId(created.id);
-      setShowCreate(false);
-      setNewSquad({ name: "", ageCategory: "U17", squadCategory: "REGULATED_CLUB", logoUrl: "", regionState: "" });
-      setNotice(`Squad created! Squad ID: ${created.squadCode}`);
+      await coachApi.patch(
+        `/api/coach/squads/${activeSquad.id}/archive`,
+        {},
+        getToken,
+      );
+      setShowArchiveConfirm(false);
+      setSelectedPlayer(null);
+      setRoster([]);
+      setNotice(`${squadName} has been archived. Its history is preserved.`);
+      await refreshSquadLists();
     } catch (e) {
       setError(e.message);
+    } finally {
+      setArchivingSquadId("");
     }
   }
+
+  async function handleRestoreSquad(squad) {
+    setRestoringSquadId(squad.id);
+    setError("");
+    try {
+      await coachApi.patch(
+        `/api/coach/squads/${squad.id}/restore`,
+        {},
+        getToken,
+      );
+      setViewingArchivedSquadId("");
+      setArchivedRoster([]);
+      setNotice(`${squad.name} has been restored to active squads.`);
+      await refreshSquadLists();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setRestoringSquadId("");
+    }
+  }
+
+  async function handleViewArchivedRoster(squadId) {
+    if (viewingArchivedSquadId === squadId) {
+      setViewingArchivedSquadId("");
+      setArchivedRoster([]);
+      return;
+    }
+    setLoadingArchivedRosterId(squadId);
+    setError("");
+    try {
+      const response = await coachApi.get(
+        `/api/coach/squads/${squadId}/roster`,
+        getToken,
+      );
+      setArchivedRoster(response.items || []);
+      setViewingArchivedSquadId(squadId);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoadingArchivedRosterId("");
+    }
+  }
+
   async function handleSearchPlayers(e) {
     e.preventDefault();
     setError("");
@@ -127,22 +247,38 @@ async function handleCreateSquad(e) {
 
   async function handleCreatePlayerSlot(e) {
     e.preventDefault();
-    setError("");
-    setIssuedPlayerUuid("");
-    try {
-      const created = await coachApi.post(
-        `/api/coach/squads/${activeSquadId}/players/pre-register`,
-        { fullName: newPlayer.fullName.trim(), positionDetail: newPlayer.positionDetail },
-        getToken
-      );
-      setIssuedPlayerUuid(created.playerUuid);
-      setNewPlayer({ fullName: "", positionDetail: "CM" });
-      const rosterResponse = await coachApi.get(`/api/coach/squads/${activeSquadId}/roster`, getToken);
-      setRoster(rosterResponse.items || []);
-      setNotice(`ELE UUID created for ${created.displayName}. The player can enter it during signup.`);
-    } catch (e) {
-      setError(e.message);
-    }
+    await runGuardedSubmission(createPlayerInFlight, setCreatingPlayer, async () => {
+      setError("");
+      setIssuedPlayerUuid("");
+      try {
+        const payload = {
+          fullName: newPlayer.fullName.trim(),
+          positionDetail: newPlayer.positionDetail,
+        };
+        const idempotencyKey = idempotencyKeyFor(playerIdempotency, {
+          squadId: activeSquadId,
+          ...payload,
+        });
+        const created = await coachApi.post(
+          `/api/coach/squads/${activeSquadId}/players/pre-register`,
+          payload,
+          getToken,
+          { "Idempotency-Key": idempotencyKey },
+        );
+        playerIdempotency.current = null;
+        setIssuedPlayerUuid(created.playerUuid);
+        setNewPlayer({ fullName: "", positionDetail: "CM" });
+        setNotice(`ELE UUID created for ${created.displayName}. The player can enter it during signup.`);
+        try {
+          const rosterResponse = await coachApi.get(`/api/coach/squads/${activeSquadId}/roster`, getToken);
+          setRoster(rosterResponse.items || []);
+        } catch (e) {
+          setError(`Player was created, but the roster could not be refreshed: ${e.message}`);
+        }
+      } catch (e) {
+        setError(e.message);
+      }
+    });
   }
 
   async function copyPlayerUuid() {
@@ -226,6 +362,20 @@ const getPlayerId = (player) => player?.userId || player?.user_id || player?.id;
           <h1 className="text-3xl font-bold">My Squad</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          {activeSquad && (
+            <span className="rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-300">
+              Active
+            </span>
+          )}
+          {activeSquad?.role === "HEAD_COACH" && (
+            <button
+              type="button"
+              onClick={() => setShowArchiveConfirm(true)}
+              className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm font-semibold text-amber-200"
+            >
+              Archive Squad
+            </button>
+          )}
           {squads.length > 0 && (
             <select
               value={activeSquadId}
@@ -265,6 +415,134 @@ const getPlayerId = (player) => player?.userId || player?.user_id || player?.id;
       {notice && <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-300">{notice}</div>}
       {error && <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</div>}
 
+      <section className="rounded-xl border border-amber-500/30 bg-[#141b16]">
+        <details className="group">
+          <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400">
+            <h2 className="text-sm font-semibold text-amber-200">
+              Archived Squads ({archivedSquads.length})
+            </h2>
+            <span className="ml-auto text-xs text-slate-400 group-open:hidden">
+              Expand
+            </span>
+            <span className="ml-auto hidden text-xs text-slate-400 group-open:inline">
+              Collapse
+            </span>
+            <svg
+              aria-hidden="true"
+              className="h-4 w-4 text-amber-200 transition-transform group-open:rotate-180"
+              viewBox="0 0 20 20"
+              fill="none"
+            >
+              <path
+                d="m5 7.5 5 5 5-5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </summary>
+          {!loadingSquads && archivedSquads.length > 0 && (
+            <div className="space-y-2 border-t border-white/10 p-3">
+              {archivedSquads.map((squad) => (
+                <article
+                  key={squad.id}
+                  className="rounded-lg border border-white/10 bg-[#0B1117] px-3 py-2"
+                >
+                  <div className="grid gap-2 sm:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_auto] sm:items-center">
+                    <div className="min-w-0">
+                      <h3 className="truncate text-sm font-semibold text-slate-100">
+                        {squad.name}
+                      </h3>
+                      <p className="truncate text-xs text-slate-400">
+                        {squad.regionState || "Location not set"}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="text-slate-300">
+                        {squad.ageCategory || "Age category not set"}
+                      </span>
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-bold text-amber-200">
+                        Archived
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                      <button
+                        type="button"
+                        onClick={() => handleViewArchivedRoster(squad.id)}
+                        disabled={loadingArchivedRosterId === squad.id}
+                        className="rounded-lg border border-white/15 px-2.5 py-1.5 text-xs font-semibold text-slate-200 disabled:opacity-60"
+                      >
+                        {loadingArchivedRosterId === squad.id
+                          ? "Loading..."
+                          : viewingArchivedSquadId === squad.id
+                            ? "Hide Roster"
+                            : "View Roster"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRestoreSquad(squad)}
+                        disabled={
+                          squad.role !== "HEAD_COACH" ||
+                          restoringSquadId === squad.id
+                        }
+                        title={
+                          squad.role === "HEAD_COACH"
+                            ? undefined
+                            : "Only the head coach can restore this squad."
+                        }
+                        className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {restoringSquadId === squad.id ? "Restoring..." : "Restore"}
+                      </button>
+                    </div>
+                  </div>
+                  {viewingArchivedSquadId === squad.id && (
+                    <div className="mt-2 border-t border-white/10 pt-2">
+                      {archivedRoster.length === 0 ? (
+                        <p className="text-xs text-slate-400">
+                          No active players are recorded for this squad.
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-white/5">
+                          {archivedRoster.map((player) => (
+                            <li
+                              key={getPlayerId(player)}
+                              className="flex flex-wrap justify-between gap-x-3 gap-y-1 py-1.5 text-xs"
+                            >
+                              <span className="text-slate-200">
+                                {player.displayName || player.username}
+                              </span>
+                              <span className="text-slate-400">
+                                {player.playerUuid || "No ELE UUID"} • {player.position || "—"}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </details>
+        {loadingSquads && (
+          <p className="px-4 pb-3 text-xs text-slate-400">
+            Loading archived squads...
+          </p>
+        )}
+        {!loadingSquads && archivedSquads.length === 0 && (
+          <p className="px-4 pb-3 text-xs text-slate-400">
+            No archived squads.
+          </p>
+        )}
+      </section>
+
+      {loadingSquads && (
+        <p className="text-sm text-slate-400">Loading active squads...</p>
+      )}
+
       {/* Coach-created player identities */}
       {activeSquadId && (
         <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-[#141b16] p-4">
@@ -299,8 +577,8 @@ const getPlayerId = (player) => player?.userId || player?.user_id || player?.id;
               >
                 {PLAYER_POSITIONS.map((position) => <option key={position} value={position}>{position}</option>)}
               </select>
-              <button type="submit" className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950">
-                Create Player ELE UUID
+              <button type="submit" disabled={creatingPlayer} className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950 disabled:cursor-wait disabled:opacity-70">
+                {creatingPlayer ? "Creating..." : "Create Player ELE UUID"}
               </button>
             </form>
           )}
@@ -486,6 +764,45 @@ const getPlayerId = (player) => player?.userId || player?.user_id || player?.id;
       </div>
 
       {/* Create Squad Modal */}
+      {showArchiveConfirm && activeSquad && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="archive-squad-title"
+            className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/30 bg-[#0B1117] p-6"
+          >
+            <div>
+              <h2 id="archive-squad-title" className="text-xl font-bold">
+                Archive {activeSquad.name}?
+              </h2>
+              <p className="mt-2 text-sm text-slate-300">
+                The squad will leave active management. Its players and history
+                will be preserved, and you can restore it later.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowArchiveConfirm(false)}
+                disabled={Boolean(archivingSquadId)}
+                className="rounded-lg bg-white/10 px-4 py-2 text-sm disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleArchiveSquad}
+                disabled={Boolean(archivingSquadId)}
+                className="rounded-lg bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 disabled:opacity-60"
+              >
+                {archivingSquadId ? "Archiving..." : "Archive Squad"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {showCreate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <form onSubmit={handleCreateSquad} className="w-full max-w-md space-y-4 rounded-2xl border border-emerald-500/30 bg-[#0B1117] p-6">
@@ -497,7 +814,9 @@ const getPlayerId = (player) => player?.userId || player?.user_id || player?.id;
             <input placeholder="Region / State (e.g. Plateau)" value={newSquad.regionState} onChange={(e) => setNewSquad({ ...newSquad, regionState: e.target.value })} className="w-full rounded-lg border border-[#354239] bg-[#141b16] px-3 py-2 text-sm" />
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowCreate(false)} className="rounded-lg bg-white/10 px-4 py-2 text-sm">Cancel</button>
-              <button type="submit" className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950">Create Squad</button>
+              <button type="submit" disabled={creatingSquad} className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950 disabled:cursor-wait disabled:opacity-70">
+                {creatingSquad ? "Creating..." : "Create Squad"}
+              </button>
             </div>
           </form>
         </div>

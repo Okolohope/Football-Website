@@ -1165,3 +1165,184 @@ def test_cors_allows_only_the_configured_frontend_origin(client: TestClient) -> 
     )
     assert rejected.status_code == 400
     assert "access-control-allow-origin" not in rejected.headers
+
+
+def _stub_coach_me_database(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    squad_rows: list[dict],
+    storage=None,
+) -> dict:
+    user_id = uuid4()
+    coach_row = {
+        "id": uuid4(),
+        "full_name": "Coach Example",
+        "date_of_birth": None,
+        "created_at": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+    }
+    calls = {}
+
+    def execute(query: str, params: tuple = ()):
+        if "FROM coaches WHERE clerk_user_id" in query:
+            return SimpleNamespace(fetchone=lambda: coach_row)
+        if "FROM users u" in query:
+            return SimpleNamespace(fetchone=lambda: {"id": user_id})
+        if "FROM squads" in query:
+            calls["query"] = query
+            calls["params"] = params
+            return SimpleNamespace(fetchall=lambda: squad_rows)
+        raise AssertionError(f"Unexpected query: {query}")
+
+    connection = SimpleNamespace(execute=execute)
+
+    @contextmanager
+    def fake_transaction(_pool):
+        yield connection
+
+    monkeypatch.setattr("coach.routes.transaction", fake_transaction)
+    client.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        "user_test_coach"
+    )
+    client.app.dependency_overrides[get_pool] = lambda: object()
+    client.app.dependency_overrides[get_storage] = lambda: storage
+    calls["user_id"] = user_id
+    calls["coach_row"] = coach_row
+    return calls
+
+
+def _canonical_squad_row(**changes) -> dict:
+    row = {
+        "id": uuid4(),
+        "squad_code": "SE-1234",
+        "name": "Northside FC",
+        "age_category": "U17",
+        "logo_url": "https://images.example.test/northside.png",
+        "squad_category": "REGULATED_CLUB",
+        "region_state": "Lagos",
+        "team_name": None,
+        "city_location": None,
+        "home_ground_pitch": None,
+        "age_group": None,
+        "team_logo_key": None,
+        "created_at": datetime(2026, 2, 3, 4, 5, 6, tzinfo=UTC),
+    }
+    return {**row, **changes}
+
+
+def test_coach_me_returns_canonical_squads_and_preserves_profile(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    squad = _canonical_squad_row(logo_url=None)
+    calls = _stub_coach_me_database(client, monkeypatch, [squad])
+
+    response = client.get("/api/coaches/me")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["coach"] == {
+        "id": str(calls["coach_row"]["id"]),
+        "fullName": "Coach Example",
+        "dateOfBirth": None,
+        "createdAt": calls["coach_row"]["created_at"].isoformat().replace("+00:00", "Z"),
+    }
+    assert result["squads"] == [
+        {
+            "recordType": "canonical",
+            "id": str(squad["id"]),
+            "squadCode": "SE-1234",
+            "name": "Northside FC",
+            "ageCategory": "U17",
+            "logoUrl": None,
+            "squadCategory": "REGULATED_CLUB",
+            "regionState": "Lagos",
+            "legacy": None,
+            "createdAt": squad["created_at"].isoformat().replace("+00:00", "Z"),
+        }
+    ]
+    assert "squad_code" in calls["query"]
+    assert "age_category" in calls["query"]
+    assert "archived_at IS NULL" in calls["query"]
+    assert "ORDER BY created_at, id" in calls["query"]
+    assert calls["params"] == (calls["user_id"],)
+
+
+def test_coach_me_preserves_older_squad_details_and_signs_legacy_logo(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    squad = _canonical_squad_row(
+        squad_code="SE-1235",
+        name="Existing modern name",
+        age_category=None,
+        logo_url=None,
+        region_state=None,
+        team_name="Oldtown Athletic",
+        city_location="Oldtown",
+        home_ground_pitch="Community Ground",
+        age_group="U15",
+        team_logo_key="logos/oldtown.png",
+    )
+
+    class FakeStorage:
+        async def signed_url(self, key: str) -> str:
+            assert key == "logos/oldtown.png"
+            return "https://signed.example.test/oldtown.png?signature=test"
+
+    _stub_coach_me_database(client, monkeypatch, [squad], storage=FakeStorage())
+
+    response = client.get("/api/coaches/me")
+
+    assert response.status_code == 200
+    legacy = response.json()["squads"][0]
+    assert legacy["recordType"] == "legacy"
+    assert legacy["name"] == "Existing modern name"
+    assert legacy["squadCode"] == "SE-1235"
+    assert legacy["ageCategory"] is None
+    assert legacy["regionState"] is None
+    assert legacy["logoUrl"] == "https://signed.example.test/oldtown.png?signature=test"
+    assert legacy["legacy"] == {
+        "teamName": "Oldtown Athletic",
+        "cityLocation": "Oldtown",
+        "homeGroundPitch": "Community Ground",
+        "ageGroup": "U15",
+    }
+
+
+def test_coach_me_returns_empty_squads_when_coach_has_none(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_coach_me_database(client, monkeypatch, [])
+
+    response = client.get("/api/coaches/me")
+
+    assert response.status_code == 200
+    assert response.json()["squads"] == []
+
+
+def test_coach_me_allows_legacy_squads_without_logo_information(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    squad = _canonical_squad_row(
+        squad_code=None,
+        name=None,
+        age_category=None,
+        logo_url=None,
+        squad_category=None,
+        region_state=None,
+        team_name="Legacy United",
+        city_location="Abuja",
+        home_ground_pitch="City Field",
+        age_group="OPEN_SENIOR",
+    )
+    _stub_coach_me_database(client, monkeypatch, [squad])
+
+    response = client.get("/api/coaches/me")
+
+    assert response.status_code == 200
+    result = response.json()["squads"][0]
+    assert result["recordType"] == "legacy"
+    assert result["logoUrl"] is None
+    assert result["legacy"]["teamName"] == "Legacy United"

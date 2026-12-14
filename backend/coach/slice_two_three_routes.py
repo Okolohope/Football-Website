@@ -3,12 +3,12 @@ import math
 from collections import defaultdict
 from datetime import datetime
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from psycopg_pool import ConnectionPool, PoolTimeout
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .auth import AuthenticatedUser, get_current_user
 from .database import transaction
@@ -19,8 +19,10 @@ from .platform_routes import (
     _coach_identity,
     _generate_code,
     _http_database_error,
+    _idempotency_fingerprint,
     _page,
     _page_response,
+    _require_squad_active,
     _require_squad_staff,
 )
 from .routes import get_pool
@@ -76,6 +78,29 @@ class ScoreInput(BaseModel):
     away_score: int = Field(ge=0, alias="awayScore")
 
     model_config = {"populate_by_name": True}
+
+
+class FriendlyGoalEventInput(BaseModel):
+    team_side: Literal["HOME", "AWAY"] = Field(alias="teamSide")
+    scorer_name: str = Field(min_length=1, max_length=120, alias="scorerName")
+    assist_name: str | None = Field(default=None, max_length=120, alias="assistName")
+
+    @field_validator("scorer_name", "assist_name", mode="before")
+    @classmethod
+    def trim_names(cls, value):
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return trimmed or None
+        return value
+
+    model_config = {"populate_by_name": True}
+
+
+class FriendlyResultInput(ScoreInput):
+    goal_events: list[FriendlyGoalEventInput] | None = Field(
+        default=None,
+        alias="goalEvents",
+    )
 
 
 class MatchEventInput(BaseModel):
@@ -532,6 +557,7 @@ def save_squad_lineup(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_squad_staff(conn, squad_id, coach["user_id"])
+            _require_squad_active(conn, squad_id)
             positions_data = [
                 {"slot": p.slot, "userId": str(p.user_id)} for p in payload.positions
             ]
@@ -578,6 +604,7 @@ def create_training_session(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_squad_staff(conn, payload.squad_id, coach["user_id"])
+            _require_squad_active(conn, payload.squad_id)
             session = conn.execute(
                 """
                 INSERT INTO training_sessions (
@@ -732,6 +759,7 @@ def verify_player_attendance(
             if not session:
                 raise HTTPException(status_code=404, detail="Training session not found")
             _require_squad_staff(conn, session["squad_id"], coach["user_id"])
+            _require_squad_active(conn, session["squad_id"])
 
             row = conn.execute(
                 """
@@ -760,13 +788,21 @@ def verify_player_attendance(
 @router.post("/matches/friendly", status_code=status.HTTP_201_CREATED)
 def create_friendly_match(
     payload: FriendlyCreateInput,
+    idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
+    request: Request,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     pool: Annotated[ConnectionPool, Depends(get_pool)],
 ) -> dict:
+    fingerprint = _idempotency_fingerprint(
+        "create_friendly_match",
+        payload.model_dump(mode="json"),
+        request.app.state.settings.clerk_secret_key.get_secret_value(),
+    )
     try:
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_squad_staff(conn, payload.home_squad_id, coach["user_id"])
+            _require_squad_active(conn, payload.home_squad_id)
 
             away_squad_id = None
             opponent_name = payload.opponent_name.strip() if payload.opponent_name else None
@@ -780,6 +816,7 @@ def create_friendly_match(
                     raise HTTPException(status_code=404, detail="Opponent Squad ID not found")
                 if away_squad["id"] == payload.home_squad_id:
                     raise HTTPException(status_code=422, detail="A squad cannot play a friendly against itself")
+                _require_squad_active(conn, away_squad["id"])
                 away_squad_id = away_squad["id"]
                 opponent_name = away_squad["name"]
             elif not opponent_name:
@@ -788,16 +825,68 @@ def create_friendly_match(
                     detail="Provide either an opponent Squad ID (SE-xxxx) or an external opponent name",
                 )
 
+            match_id = uuid4()
+            reservation = conn.execute(
+                """
+                INSERT INTO coach_friendly_match_creation_requests (
+                    coach_user_id, idempotency_key, request_fingerprint,
+                    friendly_match_id
+                )
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (coach_user_id, idempotency_key) DO NOTHING
+                RETURNING friendly_match_id
+                """,
+                (coach["user_id"], idempotency_key, fingerprint, match_id),
+            ).fetchone()
+
+            if not reservation:
+                previous = conn.execute(
+                    """
+                    SELECT request_fingerprint, friendly_match_id
+                    FROM coach_friendly_match_creation_requests
+                    WHERE coach_user_id = %s AND idempotency_key = %s
+                    FOR UPDATE
+                    """,
+                    (coach["user_id"], idempotency_key),
+                ).fetchone()
+                if not previous:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="The original match request could not be retrieved",
+                    )
+                if previous["request_fingerprint"] != fingerprint:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Idempotency-Key was already used with a different request",
+                    )
+                row = conn.execute(
+                    """
+                    SELECT id, home_squad_id, away_squad_id, opponent_name,
+                           kickoff_at, venue, home_score, away_score, status, created_at
+                    FROM friendly_matches
+                    WHERE id = %s AND created_by_coach_id = %s
+                    """,
+                    (previous["friendly_match_id"], coach["user_id"]),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="The original match for this request is no longer available",
+                    )
+                return _camelize(row)
+
             row = conn.execute(
                 """
                 INSERT INTO friendly_matches (
-                    home_squad_id, away_squad_id, opponent_name, kickoff_at, venue, created_by_coach_id
+                    id, home_squad_id, away_squad_id, opponent_name, kickoff_at,
+                    venue, created_by_coach_id
                 )
-                VALUES (%s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 RETURNING id, home_squad_id, away_squad_id, opponent_name,
                           kickoff_at, venue, home_score, away_score, status, created_at
                 """,
                 (
+                    match_id,
                     payload.home_squad_id,
                     away_squad_id,
                     opponent_name,
@@ -834,13 +923,14 @@ def list_friendly_matches(
                            page_row.opponent_name AS "opponentName",
                            page_row.kickoff_at AS "kickoffAt", page_row.venue,
                            page_row.home_score AS "homeScore", page_row.away_score AS "awayScore",
-                           page_row.status, page_row.created_at
+                           page_row.status, page_row.goal_events_status AS "goalEventsStatus",
+                           page_row.created_at
                     FROM (
                         SELECT fm.id, fm.home_squad_id, hs.name AS home_squad_name,
                                hs.squad_code AS home_squad_code, fm.away_squad_id,
                                COALESCE(aws.name, fm.opponent_name) AS opponent_name,
                                fm.kickoff_at, fm.venue, fm.home_score, fm.away_score,
-                               fm.status, fm.created_at
+                               fm.status, fm.goal_events_status, fm.created_at
                         FROM friendly_matches fm
                         JOIN squads hs ON hs.id = fm.home_squad_id
                         LEFT JOIN squads aws ON aws.id = fm.away_squad_id
@@ -858,13 +948,14 @@ def list_friendly_matches(
                            page_row.opponent_name AS "opponentName",
                            page_row.kickoff_at AS "kickoffAt", page_row.venue,
                            page_row.home_score AS "homeScore", page_row.away_score AS "awayScore",
-                           page_row.status, page_row.created_at
+                           page_row.status, page_row.goal_events_status AS "goalEventsStatus",
+                           page_row.created_at
                     FROM (
                         SELECT DISTINCT fm.id, fm.home_squad_id, hs.name AS home_squad_name,
                                hs.squad_code AS home_squad_code, fm.away_squad_id,
                                COALESCE(aws.name, fm.opponent_name) AS opponent_name,
                                fm.kickoff_at, fm.venue, fm.home_score, fm.away_score,
-                               fm.status, fm.created_at
+                               fm.status, fm.goal_events_status, fm.created_at
                         FROM friendly_matches fm
                         JOIN squads hs ON hs.id = fm.home_squad_id
                         LEFT JOIN squads aws ON aws.id = fm.away_squad_id
@@ -875,7 +966,29 @@ def list_friendly_matches(
                     WHERE TRUE
                 """
                 params = (coach["user_id"],)
-            return _page_response(_page(conn, query, params, cursor, limit))
+            page = _page(conn, query, params, cursor, limit)
+            if page["items"]:
+                match_ids = [row["id"] for row in page["items"]]
+                event_rows = conn.execute(
+                    """
+                    SELECT id, friendly_match_id, team_side, scorer_name,
+                           assist_name, event_order, created_at
+                    FROM friendly_match_goal_events
+                    WHERE friendly_match_id = ANY(%s)
+                    ORDER BY friendly_match_id, event_order
+                    """,
+                    (match_ids,),
+                ).fetchall()
+                events_by_match = defaultdict(list)
+                for event in event_rows:
+                    events_by_match[event["friendly_match_id"]].append({
+                        key: value
+                        for key, value in event.items()
+                        if key != "friendly_match_id"
+                    })
+                for row in page["items"]:
+                    row["goal_events"] = events_by_match[row["id"]]
+            return _page_response(page)
     except HTTPException:
         raise
     except (PoolTimeout, psycopg.Error) as error:
@@ -885,7 +998,7 @@ def list_friendly_matches(
 @router.patch("/matches/friendly/{match_id}/result")
 def record_friendly_result(
     match_id: UUID,
-    payload: ScoreInput,
+    payload: FriendlyResultInput,
     current_user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     pool: Annotated[ConnectionPool, Depends(get_pool)],
 ) -> dict:
@@ -893,24 +1006,102 @@ def record_friendly_result(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             match = conn.execute(
-                "SELECT id, home_squad_id FROM friendly_matches WHERE id = %s",
+                """
+                SELECT id, home_squad_id, home_score, away_score, goal_events_status
+                FROM friendly_matches
+                WHERE id = %s
+                FOR UPDATE
+                """,
                 (match_id,),
             ).fetchone()
             if not match:
                 raise HTTPException(status_code=404, detail="Friendly match not found")
             _require_squad_staff(conn, match["home_squad_id"], coach["user_id"])
+            _require_squad_active(conn, match["home_squad_id"])
 
+            if payload.goal_events is not None:
+                home_goals = sum(
+                    event.team_side == "HOME" for event in payload.goal_events
+                )
+                away_goals = sum(
+                    event.team_side == "AWAY" for event in payload.goal_events
+                )
+                if home_goals != payload.home_score or away_goals != payload.away_score:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Goal-event counts must match the submitted score",
+                    )
+            elif (
+                match["goal_events_status"] == "COMPLETE"
+                and (
+                    match["home_score"] != payload.home_score
+                    or match["away_score"] != payload.away_score
+                )
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Submit the complete goal list when correcting a score with saved goal details",
+                )
+
+            if payload.goal_events is not None:
+                conn.execute(
+                    "DELETE FROM friendly_match_goal_events WHERE friendly_match_id = %s",
+                    (match_id,),
+                )
+                for event_order, event in enumerate(payload.goal_events, start=1):
+                    conn.execute(
+                        """
+                        INSERT INTO friendly_match_goal_events (
+                          friendly_match_id, team_side, scorer_name, assist_name,
+                          event_order
+                        )
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (
+                            match_id,
+                            event.team_side,
+                            event.scorer_name,
+                            event.assist_name,
+                            event_order,
+                        ),
+                    )
+
+            goal_events_status = (
+                "COMPLETE"
+                if payload.goal_events is not None
+                else match["goal_events_status"]
+            )
             row = conn.execute(
                 """
                 UPDATE friendly_matches
-                SET home_score = %s, away_score = %s, status = 'COMPLETED'
+                SET home_score = %s, away_score = %s, status = 'COMPLETED',
+                    goal_events_status = %s
                 WHERE id = %s
                 RETURNING id, home_squad_id, away_squad_id, opponent_name,
-                          kickoff_at, venue, home_score, away_score, status
+                          kickoff_at, venue, home_score, away_score, status,
+                          goal_events_status
                 """,
-                (payload.home_score, payload.away_score, match_id),
+                (
+                    payload.home_score,
+                    payload.away_score,
+                    goal_events_status,
+                    match_id,
+                ),
             ).fetchone()
-            return _camelize(row)
+            event_rows = conn.execute(
+                """
+                SELECT id, team_side, scorer_name, assist_name, event_order,
+                       created_at
+                FROM friendly_match_goal_events
+                WHERE friendly_match_id = %s
+                ORDER BY event_order
+                """,
+                (match_id,),
+            ).fetchall()
+            return {
+                **_camelize(row),
+                "goalEvents": [_camelize(event) for event in event_rows],
+            }
     except HTTPException:
         raise
     except (PoolTimeout, psycopg.Error) as error:
@@ -1019,6 +1210,7 @@ def request_join_tournament(
         with transaction(pool) as conn:
             coach = _coach_identity(conn, current_user.clerk_user_id)
             _require_squad_staff(conn, payload.squad_id, coach["user_id"])
+            _require_squad_active(conn, payload.squad_id)
             t = conn.execute(
                 "SELECT id, status, max_teams FROM tournaments WHERE id = %s",
                 (tournament_id,),
@@ -1085,11 +1277,12 @@ def add_tournament_team_manually(
             team_name = payload.manual_team_name.strip() if payload.manual_team_name else None
             if payload.squad_code and payload.squad_code.strip():
                 sq = conn.execute(
-                    "SELECT id, name FROM squads WHERE LOWER(squad_code) = LOWER(%s)",
+                    "                    SELECT id, name FROM squads WHERE LOWER(squad_code) = LOWER(%s)",
                     (payload.squad_code.strip(),),
                 ).fetchone()
                 if not sq:
                     raise HTTPException(status_code=404, detail="Squad ID not found")
+                _require_squad_active(conn, sq["id"])
                 squad_id = sq["id"]
                 team_name = sq["name"]
             elif not team_name:

@@ -1,9 +1,11 @@
 from datetime import date, datetime
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .platform_schemas import SquadAgeCategory, SquadCategory
 
 
 class AgeGroup(StrEnum):
@@ -106,6 +108,62 @@ class Squad(BaseModel):
     created_at: datetime = Field(serialization_alias="createdAt")
 
 
+class LegacyCoachMeSquadDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    team_name: ShortName = Field(serialization_alias="teamName")
+    city_location: Location = Field(serialization_alias="cityLocation")
+    home_ground_pitch: Location = Field(serialization_alias="homeGroundPitch")
+    age_group: AgeGroup = Field(serialization_alias="ageGroup")
+
+
+class CoachMeSquad(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    record_type: Literal["canonical", "legacy"] = Field(serialization_alias="recordType")
+    id: UUID
+    squad_code: str | None = Field(
+        default=None,
+        pattern=r"^SE-[0-9]{4}$",
+        serialization_alias="squadCode",
+    )
+    name: ShortName | None = None
+    age_category: SquadAgeCategory | None = Field(
+        default=None,
+        serialization_alias="ageCategory",
+    )
+    logo_url: str | None = Field(default=None, serialization_alias="logoUrl")
+    squad_category: SquadCategory | None = Field(
+        default=None,
+        serialization_alias="squadCategory",
+    )
+    region_state: Annotated[str | None, Field(max_length=100)] = Field(
+        default=None,
+        serialization_alias="regionState",
+    )
+    legacy: LegacyCoachMeSquadDetails | None = None
+    created_at: datetime = Field(serialization_alias="createdAt")
+
+    @model_validator(mode="after")
+    def validate_squad_format(self) -> "CoachMeSquad":
+        if self.record_type == "canonical":
+            if any(
+                value is None
+                for value in (
+                    self.squad_code,
+                    self.name,
+                    self.age_category,
+                    self.squad_category,
+                )
+            ):
+                raise ValueError("Canonical squads require their canonical identity fields")
+            if self.legacy is not None:
+                raise ValueError("Canonical squads cannot include legacy squad details")
+        elif self.legacy is None:
+            raise ValueError("Legacy squads require their legacy squad details")
+        return self
+
+
 class OnboardingResult(BaseModel):
     coach: CoachProfile
     squad: Squad
@@ -113,7 +171,7 @@ class OnboardingResult(BaseModel):
 
 class CoachMeResult(BaseModel):
     coach: CoachProfile
-    squads: list[Squad]
+    squads: list[CoachMeSquad]
 
 
 class TournamentAgeCategory(StrEnum):
